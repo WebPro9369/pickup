@@ -1,0 +1,23 @@
+# Defaults to a local Postgres reachable over the default socket as your OS
+# user (what Homebrew / Postgres.app give you). Override with DB_HOST, DB_PORT,
+# DB_USER and DB_PASSWORD, e.g. when using the docker-compose.yml at the repo root.
+default: &default
+  adapter: postgresql
+  encoding: unicode
+  max_connections: <%= ENV.fetch("RAILS_MAX_THREADS") { 5 }.to_i + 5 %>
+  host: <%= ENV["DB_HOST"] %>
+  port: <%= ENV["DB_PORT"] %>
+  username: <%= ENV["DB_USER"] %>
+  password: <%= ENV["DB_PASSWORD"] %>
+
+development:
+  <<: *default
+  database: pickup_development
+
+test:
+  <<: *default
+  database: pickup_test<%= ENV["TEST_ENV_NUMBER"] %>
+
+production:
+  <<: *default
+  database: pickup_production

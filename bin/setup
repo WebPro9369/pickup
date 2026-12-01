@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Installs dependencies and prepares the database. Safe to run again at any time.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+if [ -f .env ]; then set -a; . ./.env; set +a; fi
+
+fail() { echo "✗ $1" >&2; exit 1; }
+
+command -v ruby >/dev/null || fail "Ruby is not installed (3.3 or newer is required)."
+ruby -e 'exit(Gem::Version.new(RUBY_VERSION) >= Gem::Version.new("3.3") ? 0 : 1)' \
+  || fail "Ruby 3.3 or newer is required, found $(ruby -e 'print RUBY_VERSION')."
+command -v node >/dev/null || fail "Node.js is not installed (22.18 or newer is required)."
+node -e 'const [a, b] = process.versions.node.split(".").map(Number); process.exit(a > 22 || (a === 22 && b >= 18) ? 0 : 1)' \
+  || fail "Node.js 22.18 or newer is required, found $(node -v)."
+
+echo "== Ruby gems =="
+(cd web && (bundle check >/dev/null 2>&1 || bundle install))
+
+echo "== npm packages =="
+npm install --no-fund --no-audit --loglevel=error
+
+echo "== Database =="
+(cd web && bin/rails db:prepare) || fail "Could not prepare the database. Is Postgres running? See 'Postgres' in README.md."
+
+echo "✓ Ready. Start everything with bin/dev"

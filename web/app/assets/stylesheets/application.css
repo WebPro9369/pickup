@@ -1,0 +1,32 @@
+:root { --ink: #1c2530; --muted: #66727f; --line: #dfe4ea; --accent: #0b6e4f; --danger: #b3261e; --bg: #f6f7f9; }
+* { box-sizing: border-box; }
+body { margin: 0; font: 16px/1.5 system-ui, sans-serif; color: var(--ink); background: var(--bg); }
+a { color: var(--accent); }
+main { max-width: 760px; margin: 0 auto; padding: 16px; }
+h1 { font-size: 1.6rem; margin: 16px 0 8px; }
+h2 { font-size: 1.1rem; margin: 0 0 8px; }
+code { background: #e9edf1; padding: 1px 4px; border-radius: 4px; }
+.topbar { display: flex; justify-content: space-between; align-items: center; padding: 12px 16px; background: #fff; border-bottom: 1px solid var(--line); }
+.topbar nav { display: flex; gap: 16px; align-items: center; }
+.brand { font-weight: 700; font-size: 1.2rem; text-decoration: none; }
+.muted { color: var(--muted); font-size: .92rem; }
+.card { background: #fff; border: 1px solid var(--line); border-radius: 10px; padding: 16px; margin: 12px 0; }
+.event-row, .event-head, .roster-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
+.event-row p, .event-head p { margin: 0; }
+.badge { white-space: nowrap; background: #e3f4ec; color: var(--accent); border-radius: 999px; padding: 2px 10px; font-size: .85rem; }
+.badge-off { background: #eceff2; color: var(--muted); }
+.form { display: flex; flex-direction: column; gap: 6px; }
+.form label { font-weight: 600; margin-top: 8px; }
+input, select, textarea { font: inherit; padding: 8px; border: 1px solid var(--line); border-radius: 6px; width: 100%; }
+button, input[type=submit] { font: inherit; width: auto; align-self: flex-start; margin-top: 10px; padding: 8px 16px; border: 0; border-radius: 6px; background: var(--accent); color: #fff; cursor: pointer; }
+button.secondary { background: #fff; color: var(--ink); border: 1px solid var(--line); }
+button.link { background: none; color: var(--accent); padding: 0; margin: 0; text-decoration: underline; }
+button.danger { color: var(--danger); }
+.actions { display: flex; gap: 16px; align-items: center; }
+.roster, .comments { list-style: none; padding: 0; margin: 0 0 8px; }
+.roster li { padding: 4px 0; border-bottom: 1px solid var(--line); }
+.comment { padding: 8px 0; border-bottom: 1px solid var(--line); }
+.comment p { margin: 2px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.flash { padding: 10px 14px; border-radius: 8px; background: #e3f4ec; }
+.flash-alert { background: #fbe9e7; color: var(--danger); }
+.errors { color: var(--danger); margin: 0; padding-left: 18px; }

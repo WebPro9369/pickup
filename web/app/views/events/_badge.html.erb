@@ -1,0 +1,7 @@
+<% if event.cancelled? %>
+  <span class="badge badge-off">Cancelled</span>
+<% elsif event.full? %>
+  <span class="badge badge-off">Full</span>
+<% else %>
+  <span class="badge">Need <%= pluralize(event.spots_left, "more player") %></span>
+<% end %>

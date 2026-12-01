@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Runs every check: Rails tests, Node tests and the TypeScript type check.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+if [ -f .env ]; then set -a; . ./.env; set +a; fi
+
+echo "== Rails tests =="
+(cd web && bin/rails test)
+
+echo "== Node tests =="
+npm test --silent
+
+echo "== Type check =="
+npm run typecheck --silent
+
+echo "✓ All green"

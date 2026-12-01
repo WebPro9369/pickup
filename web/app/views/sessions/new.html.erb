@@ -1,0 +1,19 @@
+<% content_for :title, "Sign in · Pickup" %>
+<h1>Sign in</h1>
+
+<%= form_with url: session_path, class: "card form" do |form| %>
+  <%= form.label :email, "E-mail" %>
+  <%= form.email_field :email, value: params[:email], required: true, autofocus: true %>
+
+  <%= form.label :password %>
+  <%= form.password_field :password, required: true %>
+
+  <%= form.submit "Sign in" %>
+<% end %>
+
+<% if Rails.env.development? %>
+  <p class="muted">
+    Seeded accounts: <code>maya@example.com</code>, <code>leo@example.com</code>, <code>sam@example.com</code>
+    and friends (see <code>db/seeds.rb</code>) — password <code>password</code>.
+  </p>
+<% end %>

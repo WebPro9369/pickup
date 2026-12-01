@@ -1,0 +1,22 @@
+{
+  "name": "@pickup/realtime",
+  "private": true,
+  "type": "module",
+  "description": "WebSocket gateway: Rails publishes, browsers subscribe.",
+  "scripts": {
+    "dev": "node --watch src/server.ts",
+    "start": "node src/server.ts",
+    "test": "node --test \"test/**/*.test.ts\"",
+    "typecheck": "tsc -p ."
+  },
+  "dependencies": {
+    "fastify": "^5.2.0",
+    "jsonwebtoken": "^9.0.2",
+    "pino-pretty": "^13.2.0",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/jsonwebtoken": "^9.0.7",
+    "@types/ws": "^8.5.13"
+  }
+}

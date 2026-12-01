@@ -1,0 +1,58 @@
+<% content_for :title, "#{@event.title} · Pickup" %>
+<% content_for :head do %>
+  <%= javascript_include_tag "live", defer: true %>
+<% end %>
+
+<%# live.js reads these attributes to open a WebSocket to the realtime service. %>
+<div id="event"
+     data-channel="<%= @event.realtime_channel %>"
+     data-roster-url="<%= roster_event_path(@event) %>"
+     <% if signed_in? %>
+       data-realtime-url="<%= Realtime.public_url %>"
+       data-realtime-token="<%= Realtime.token_for(current_user) %>"
+     <% end %>>
+
+  <header class="event-head">
+    <div>
+      <h1><%= @event.title %></h1>
+      <p class="muted">
+        <%= @event.sport.humanize %> · <%= @event.location %> ·
+        <%= time_tag @event.starts_at, @event.starts_at.to_fs(:long) %> ·
+        organized by <%= @event.organizer.name %>
+      </p>
+    </div>
+    <span id="live-status" class="muted" hidden>○ offline</span>
+  </header>
+
+  <% if @event.description.present? %>
+    <%= simple_format @event.description %>
+  <% end %>
+
+  <% if @event.organized_by?(current_user) && @event.joinable? %>
+    <div class="actions">
+      <%= link_to "Edit", edit_event_path(@event) %>
+      <%= button_to "Cancel event", cancel_event_path(@event), class: "link danger",
+            form: { onsubmit: "return confirm('Cancel this event for everyone?')" } %>
+    </div>
+  <% end %>
+
+  <section id="roster" class="card">
+    <%= render "events/roster", event: @event %>
+  </section>
+
+  <section class="card">
+    <h2>Discussion</h2>
+    <ul id="comments" class="comments">
+      <%= render partial: "events/comment", collection: @comments %>
+    </ul>
+
+    <% if signed_in? %>
+      <%= form_with model: [ @event, @comment ], class: "form" do |form| %>
+        <%= form.text_area :body, rows: 2, required: true, maxlength: 2000, placeholder: "Who brings the ball?" %>
+        <%= form.submit "Post comment" %>
+      <% end %>
+    <% else %>
+      <p class="muted"><%= link_to "Sign in", new_session_path %> to join the discussion.</p>
+    <% end %>
+  </section>
+</div>

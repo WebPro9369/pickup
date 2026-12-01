@@ -1,0 +1,21 @@
+{
+  "name": "pickup",
+  "private": true,
+  "description": "Pickup - sports meetups. Rails app plus two Node services.",
+  "workspaces": [
+    "services/*"
+  ],
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "dev": "bin/dev",
+    "test": "npm test --workspaces",
+    "typecheck": "npm run typecheck --workspaces"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "concurrently": "^9.1.0",
+    "typescript": "^5.9.0"
+  }
+}

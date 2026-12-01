@@ -1,0 +1,35 @@
+# Maya's game: 2 of 10 players (Maya, Leo).
+basketball:
+  organizer: maya
+  title: Sunday morning basketball
+  sport: basketball
+  location: Riverside Park, court 2
+  description: Full court 5v5.
+  starts_at: <%= 3.days.from_now.to_fs(:db) %>
+  capacity: 10
+
+# Leo's game: full, 2 of 2 players (Leo, Sam).
+tennis:
+  organizer: leo
+  title: Singles tennis
+  sport: tennis
+  location: City Tennis Club
+  starts_at: <%= 4.days.from_now.to_fs(:db) %>
+  capacity: 2
+
+cancelled:
+  organizer: maya
+  title: Rained-out run
+  sport: running
+  location: Canal bridge
+  starts_at: <%= 2.days.from_now.to_fs(:db) %>
+  capacity: 8
+  cancelled_at: <%= 1.hour.ago.to_fs(:db) %>
+
+past:
+  organizer: maya
+  title: Last week's volleyball
+  sport: volleyball
+  location: Beach court
+  starts_at: <%= 7.days.ago.to_fs(:db) %>
+  capacity: 12

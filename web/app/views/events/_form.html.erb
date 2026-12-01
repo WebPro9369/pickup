@@ -1,0 +1,23 @@
+<%= form_with model: event, class: "card form" do |form| %>
+  <%= render "shared/errors", record: event %>
+
+  <%= form.label :title %>
+  <%= form.text_field :title, required: true, placeholder: "Sunday morning 5-a-side" %>
+
+  <%= form.label :sport %>
+  <%= form.select :sport, Event::SPORTS.map { |sport| [ sport.humanize, sport ] } %>
+
+  <%= form.label :location %>
+  <%= form.text_field :location, required: true, placeholder: "Riverside Park, court 2" %>
+
+  <%= form.label :starts_at, "Starts at (UTC)" %>
+  <%= form.datetime_local_field :starts_at, required: true %>
+
+  <%= form.label :capacity, "Players needed in total (including you)" %>
+  <%= form.number_field :capacity, min: 2, max: 100, required: true %>
+
+  <%= form.label :description, "Details" %>
+  <%= form.text_area :description, rows: 4 %>
+
+  <%= form.submit %>
+<% end %>

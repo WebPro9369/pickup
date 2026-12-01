@@ -1,0 +1,23 @@
+maya_basketball:
+  event: basketball
+  user: maya
+
+leo_basketball:
+  event: basketball
+  user: leo
+
+leo_tennis:
+  event: tennis
+  user: leo
+
+sam_tennis:
+  event: tennis
+  user: sam
+
+maya_cancelled:
+  event: cancelled
+  user: maya
+
+maya_past:
+  event: past
+  user: maya

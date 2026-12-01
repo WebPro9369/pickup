@@ -1,0 +1,23 @@
+<div class="roster-head">
+  <h2>Players (<%= event.participations.size %>/<%= event.capacity %>)</h2>
+  <%= render "events/badge", event: event %>
+</div>
+
+<ul class="roster">
+  <% event.participations.includes(:user).order(:created_at).each do |participation| %>
+    <li>
+      <%= participation.user.name %>
+      <% if participation.organizer? %><span class="muted">· organizer</span><% end %>
+    </li>
+  <% end %>
+</ul>
+
+<% if !signed_in? %>
+  <p class="muted"><%= link_to "Sign in", new_session_path %> to join.</p>
+<% elsif event.organized_by?(current_user) %>
+  <p class="muted">You're organizing this one.</p>
+<% elsif event.participant?(current_user) %>
+  <%= button_to "Leave", event_participation_path(event), method: :delete, class: "secondary" %>
+<% elsif event.joinable? && !event.full? %>
+  <%= button_to "Join", event_participation_path(event) %>
+<% end %>

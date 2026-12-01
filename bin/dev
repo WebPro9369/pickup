@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Sets up whatever is missing, then runs the whole system:
+#   web       Rails app                 http://localhost:3000
+#   jobs      Solid Queue worker
+#   realtime  WebSocket gateway (Node)  http://localhost:4001
+#   notifier  E-mail service (Node)     http://localhost:4002
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+bin/setup
+if [ -f .env ]; then set -a; . ./.env; set +a; fi
+
+exec npx concurrently \
+  --names web,jobs,realtime,notifier \
+  --prefix-colors green,yellow,cyan,magenta \
+  "cd web && bin/rails server -p ${WEB_PORT:-3000}" \
+  "cd web && bin/jobs" \
+  "PORT=4001 npm run dev --silent -w @pickup/realtime" \
+  "PORT=4002 npm run dev --silent -w @pickup/notifier"

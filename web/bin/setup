@@ -1,0 +1,8 @@
+#!/usr/bin/env ruby
+# Sets up the Rails app only. Most of the time you want ../bin/setup instead.
+APP_ROOT = File.expand_path("..", __dir__)
+
+Dir.chdir(APP_ROOT) do
+  system("bundle check") || system("bundle install", exception: true)
+  system("bin/rails db:prepare", exception: true)
+end

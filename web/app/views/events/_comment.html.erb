@@ -1,0 +1,5 @@
+<li id="comment-<%= comment.id %>" class="comment">
+  <strong><%= comment.user.name %></strong>
+  <%= time_tag comment.created_at, comment.created_at.to_fs(:short), class: "muted" %>
+  <p><%= comment.body %></p>
+</li>

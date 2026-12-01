@@ -1,0 +1,19 @@
+<h1>Upcoming games</h1>
+
+<% if @events.empty? %>
+  <p class="muted">Nothing planned yet. <%= link_to "Post the first event", new_event_path %>.</p>
+<% end %>
+
+<% @events.each do |event| %>
+  <article class="card event-row">
+    <div>
+      <h2><%= link_to event.title, event %></h2>
+      <p class="muted">
+        <%= event.sport.humanize %> · <%= event.location %> ·
+        <%= time_tag event.starts_at, event.starts_at.to_fs(:long) %> ·
+        by <%= event.organizer.name %>
+      </p>
+    </div>
+    <%= render "events/badge", event: event %>
+  </article>
+<% end %>

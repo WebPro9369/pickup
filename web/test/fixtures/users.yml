@@ -1,0 +1,22 @@
+# Everyone's password is "password".
+<% digest = BCrypt::Password.create("password", cost: BCrypt::Engine::MIN_COST) %>
+
+maya:
+  name: Maya
+  email: maya@example.com
+  password_digest: <%= digest %>
+
+leo:
+  name: Leo
+  email: leo@example.com
+  password_digest: <%= digest %>
+
+sam:
+  name: Sam
+  email: sam@example.com
+  password_digest: <%= digest %>
+
+priya:
+  name: Priya
+  email: priya@example.com
+  password_digest: <%= digest %>

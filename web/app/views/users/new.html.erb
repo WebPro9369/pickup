@@ -1,0 +1,17 @@
+<% content_for :title, "Sign up · Pickup" %>
+<h1>Sign up</h1>
+
+<%= form_with model: @user, class: "card form" do |form| %>
+  <%= render "shared/errors", record: @user %>
+
+  <%= form.label :name %>
+  <%= form.text_field :name, required: true, autofocus: true %>
+
+  <%= form.label :email, "E-mail" %>
+  <%= form.email_field :email, required: true %>
+
+  <%= form.label :password, "Password (8+ characters)" %>
+  <%= form.password_field :password, required: true, minlength: 8 %>
+
+  <%= form.submit "Create account" %>
+<% end %>

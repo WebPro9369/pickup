@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <title><%= content_for(:title) || "Pickup" %></title>
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <%= csrf_meta_tags %>
+    <%= csp_meta_tag %>
+    <%= stylesheet_link_tag :app %>
+    <%= yield :head %>
+  </head>
+
+  <body>
+    <header class="topbar">
+      <%= link_to "Pickup", root_path, class: "brand" %>
+      <nav>
+        <% if signed_in? %>
+          <%= link_to "Post an event", new_event_path %>
+          <span class="muted"><%= current_user.name %></span>
+          <%= button_to "Sign out", session_path, method: :delete, class: "link" %>
+        <% else %>
+          <%= link_to "Sign in", new_session_path %>
+          <%= link_to "Sign up", new_user_path %>
+        <% end %>
+      </nav>
+    </header>
+
+    <main>
+      <% flash.each do |kind, message| %>
+        <p class="flash flash-<%= kind %>"><%= message %></p>
+      <% end %>
+
+      <%= yield %>
+    </main>
+  </body>
+</html>

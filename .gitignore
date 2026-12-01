@@ -1,0 +1,11 @@
+node_modules/
+.env
+.DS_Store
+
+# Rails
+web/log/*
+web/tmp/*
+!web/log/.keep
+!web/tmp/.keep
+web/storage/
+web/config/master.key
