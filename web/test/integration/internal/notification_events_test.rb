@@ -19,6 +19,26 @@ class Internal::NotificationEventsTest < ActionDispatch::IntegrationTest
     assert_equal Time.utc(2026, 1, 1, 10), notification.sent_at
   end
 
+  test "delivered and bounced events settle the notification" do
+    post_notifier_webhook event_for(notifications(:sent), type: "notification.delivered")
+    assert_response :no_content
+    assert notifications(:sent).reload.delivered?
+
+    post_notifier_webhook event_for(notifications(:accepted), type: "notification.bounced", last_error: "mailbox does not exist")
+    assert_response :no_content
+    assert_equal [ "bounced", "mailbox does not exist" ], notifications(:accepted).reload.values_at(:status, :last_error)
+  end
+
+  test "events arriving out of order never move a notification backwards" do
+    notification = notifications(:accepted)
+
+    post_notifier_webhook event_for(notification, type: "notification.delivered")
+    post_notifier_webhook event_for(notification, type: "notification.sent")
+
+    assert_response :no_content
+    assert notification.reload.delivered?
+  end
+
   test "a failed event records why" do
     notification = notifications(:accepted)
 

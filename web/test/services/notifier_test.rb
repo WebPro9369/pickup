@@ -26,6 +26,18 @@ class NotifierTest < ActiveSupport::TestCase
     assert_requested request
   end
 
+  test "requests are spread over every notifier instance" do
+    urls = [ "http://localhost:4002", "http://localhost:4003" ]
+    stubs = urls.map { |url| stub_request(:post, "#{url}/notifications").to_return(status: 202, body: { id: SecureRandom.uuid, status: "queued" }.to_json) }
+    previous, Rails.configuration.x.notifier.urls = Rails.configuration.x.notifier.urls, urls
+
+    40.times { Notifier.deliver(user: users(:maya), template: "participant_joined") }
+
+    stubs.each { |stub| assert_requested stub, at_least_times: 1 }
+  ensure
+    Rails.configuration.x.notifier.urls = previous
+  end
+
   test "accepts a fresh signature over the exact body" do
     assert Notifier.valid_signature?(signature, BODY)
   end

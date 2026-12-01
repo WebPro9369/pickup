@@ -1,7 +1,10 @@
 import type pg from "pg";
 import { transaction, type Queryable } from "./db.ts";
 
-export type NotificationStatus = "queued" | "sending" | "sent" | "failed";
+export type NotificationStatus = "queued" | "sending" | "verifying" | "sent" | "delivered" | "bounced" | "failed";
+
+/** Statuses a notification never leaves. */
+export const FINAL_STATUSES: readonly NotificationStatus[] = ["delivered", "bounced", "failed"];
 
 export interface Recipient {
   user_id: number;
@@ -20,6 +23,8 @@ export interface Notification {
   status: NotificationStatus;
   attempts: number;
   next_attempt_at: Date;
+  attempted_at: Date | null;
+  verify_at: Date | null;
   locked_by: string | null;
   locked_until: Date | null;
   last_error: string | null;
@@ -27,7 +32,17 @@ export interface Notification {
   created_at: Date;
   updated_at: Date;
   sent_at: Date | null;
+  delivered_at: Date | null;
+  bounced_at: Date | null;
   failed_at: Date | null;
+}
+
+/** A notification handed to a worker so it can ask the provider what became of it. */
+export interface Verification extends Notification {
+  /** Milliseconds since the send attempt in question started, by the database clock. */
+  attempt_age_ms: number;
+  /** Milliseconds since the provider accepted it (only when status is `sent`). */
+  sent_age_ms: number | null;
 }
 
 export interface NewNotification {
@@ -48,10 +63,25 @@ export interface WebhookEvent {
   created_at: Date;
 }
 
+/** What the provider says became of a message, from a receipt or from asking. */
+export interface ProviderOutcome {
+  status: "delivered" | "bounced";
+  providerMessageId: string;
+  /** Our notification id, as echoed back by the provider. */
+  reference?: string | null;
+  occurredAt?: Date;
+  reason?: string | null;
+}
+
+export type OutcomeResult = "applied" | "already_final" | "unknown_message";
+
 export interface QueueStats {
   queued: number;
   sending: number;
+  verifying: number;
   sent: number;
+  delivered: number;
+  bounced: number;
   failed: number;
   /** Seconds the oldest due notification has been waiting; 0 when nothing is due. */
   oldest_due_seconds: number;
@@ -60,16 +90,22 @@ export interface QueueStats {
 }
 
 const ms = (value: number) => `${Math.max(Math.round(value), 0)} milliseconds`;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /**
- * All SQL lives here. Three rules hold throughout:
+ * All SQL lives here. Four rules hold throughout:
  *
  *  1. Time comes from Postgres (`now()`), never from this process, so several
- *     workers with slightly different clocks still agree on what is due.
- *  2. A worker only finishes a notification it still holds the lease for
- *     (`locked_by = $worker AND status = 'sending'`). If its lease ran out and
- *     someone else took over, its write matches nothing and reports `false`.
- *  3. A final status and its webhook event are written in one transaction.
+ *     instances with slightly different clocks still agree on what is due.
+ *  2. A worker only settles a notification it still holds the lease for
+ *     (`locked_by = $worker`, in the status it claimed it in). If its lease ran
+ *     out and someone else took over, its write matches nothing and reports
+ *     `false`.
+ *  3. Facts from the provider (a receipt, a lookup result) are applied without
+ *     a lease: they are true whoever holds the row. They never move a
+ *     notification out of a final status.
+ *  4. A status the caller cares about and its webhook event are written in one
+ *     transaction.
  */
 export class NotificationStore {
   private readonly pool: pg.Pool;
@@ -93,13 +129,21 @@ export class NotificationStore {
     return rows[0] ?? null;
   }
 
+  // --- Sending ---------------------------------------------------------------
+
+  /** How many notifications are due to be sent right now, counting no further than `limit`. */
+  async dueCount(limit: number): Promise<number> {
+    const { rows } = await this.pool.query<{ due: string }>(
+      "SELECT count(*) AS due FROM (SELECT 1 FROM notifications WHERE status = 'queued' AND next_attempt_at <= now() LIMIT $1) AS due",
+      [limit]
+    );
+    return Number(rows[0]!.due);
+  }
+
   /**
    * Hands up to `limit` due notifications to `workerId` and starts their lease.
-   *
-   * Due means: queued and past its next_attempt_at, or stuck in `sending` under
-   * a lease that has run out (its worker died or stalled). SKIP LOCKED lets
-   * several workers claim at once without waiting on, or double-claiming, each
-   * other's rows. Claiming counts as an attempt.
+   * SKIP LOCKED lets several workers claim at once without waiting on, or
+   * double-claiming, each other's rows. Claiming counts as an attempt.
    */
   async claim(workerId: string, limit: number, leaseMs: number): Promise<Notification[]> {
     if (limit <= 0) return [];
@@ -109,14 +153,14 @@ export class NotificationStore {
        UPDATE notifications
           SET status = 'sending',
               attempts = attempts + 1,
+              attempted_at = now(),
               locked_by = $1,
               locked_until = now() + $2::interval,
               updated_at = now()
         WHERE id IN (
                 SELECT id
                   FROM notifications
-                 WHERE (status = 'queued' AND next_attempt_at <= now())
-                    OR (status = 'sending' AND locked_until < now())
+                 WHERE status = 'queued' AND next_attempt_at <= now()
                  ORDER BY next_attempt_at, created_at
                  LIMIT $3
                    FOR UPDATE SKIP LOCKED
@@ -129,16 +173,20 @@ export class NotificationStore {
     return rows;
   }
 
-  /** The provider accepted the e-mail. */
-  markSent(id: string, workerId: string, providerMessageId: string): Promise<boolean> {
+  /**
+   * The provider accepted the e-mail. Delivery is still to come; if no receipt
+   * has arrived after `receiptTimeoutMs`, a worker will go and ask.
+   */
+  markSent(id: string, workerId: string, providerMessageId: string, receiptTimeoutMs: number): Promise<boolean> {
     return transaction(this.pool, async (client) => {
       const { rows } = await client.query<Notification>(
         `UPDATE notifications
             SET status = 'sent', sent_at = now(), provider_message_id = $3, last_error = NULL,
+                verify_at = now() + $4::interval,
                 locked_by = NULL, locked_until = NULL, updated_at = now()
-          WHERE id = $1 AND locked_by = $2 AND status = 'sending'
+          WHERE id = $1 AND locked_by = $2 AND status IN ('sending', 'verifying')
           RETURNING *`,
-        [id, workerId, providerMessageId]
+        [id, workerId, providerMessageId, ms(receiptTimeoutMs)]
       );
       if (!rows[0]) return false;
 
@@ -147,26 +195,31 @@ export class NotificationStore {
     });
   }
 
-  /** The send did not work; try again after `delayMs`. */
-  async retryLater(id: string, workerId: string, error: string, delayMs: number): Promise<boolean> {
+  /**
+   * Nothing was sent; try again after `delayMs`. With `refundAttempt`, the try
+   * does not count against the notification (it was turned away for our
+   * sending rate, not for anything about this e-mail).
+   */
+  async retryLater(id: string, workerId: string, error: string, delayMs: number, options: { refundAttempt?: boolean } = {}): Promise<boolean> {
     const { rowCount } = await this.pool.query(
       `UPDATE notifications
           SET status = 'queued', next_attempt_at = now() + $4::interval, last_error = $3,
+              attempts = attempts - $5::int, verify_at = NULL,
               locked_by = NULL, locked_until = NULL, updated_at = now()
-        WHERE id = $1 AND locked_by = $2 AND status = 'sending'`,
-      [id, workerId, error, ms(delayMs)]
+        WHERE id = $1 AND locked_by = $2 AND status IN ('sending', 'verifying')`,
+      [id, workerId, error, ms(delayMs), options.refundAttempt ? 1 : 0]
     );
     return rowCount === 1;
   }
 
-  /** Out of attempts. */
+  /** Nothing was sent and nothing will be: out of attempts, or the provider will never take it. */
   markFailed(id: string, workerId: string, error: string): Promise<boolean> {
     return transaction(this.pool, async (client) => {
       const { rows } = await client.query<Notification>(
         `UPDATE notifications
-            SET status = 'failed', failed_at = now(), last_error = $3,
+            SET status = 'failed', failed_at = now(), last_error = $3, verify_at = NULL,
                 locked_by = NULL, locked_until = NULL, updated_at = now()
-          WHERE id = $1 AND locked_by = $2 AND status = 'sending'
+          WHERE id = $1 AND locked_by = $2 AND status IN ('sending', 'verifying')
           RETURNING *`,
         [id, workerId, error]
       );
@@ -178,18 +231,112 @@ export class NotificationStore {
   }
 
   /**
-   * Gives a claimed notification back untouched, e.g. when the worker is
-   * shutting down before it got to send. The claim's attempt is refunded.
+   * We cannot tell whether the provider accepted the e-mail. Park it until
+   * `verifyInMs` from now, when the provider's search can be trusted to show it.
    */
-  async release(id: string, workerId: string): Promise<boolean> {
+  async markUnknown(id: string, workerId: string, error: string, verifyInMs: number): Promise<boolean> {
     const { rowCount } = await this.pool.query(
       `UPDATE notifications
-          SET status = 'queued', attempts = GREATEST(attempts - 1, 0),
+          SET status = 'verifying', verify_at = now() + $4::interval, last_error = $3,
               locked_by = NULL, locked_until = NULL, updated_at = now()
         WHERE id = $1 AND locked_by = $2 AND status = 'sending'`,
-      [id, workerId]
+      [id, workerId, error, ms(verifyInMs)]
     );
     return rowCount === 1;
+  }
+
+  // --- Verifying -------------------------------------------------------------
+
+  /**
+   * Hands `workerId` up to `limit` notifications whose fate has to be looked up:
+   *
+   *  - `verifying` and due: a send whose outcome was unknown;
+   *  - `sending` under an expired lease: the worker died or stalled mid-send,
+   *    which is the same uncertainty, so it becomes `verifying`;
+   *  - `sent` and due: accepted long enough ago that the receipt is overdue.
+   */
+  async claimForVerification(workerId: string, limit: number, leaseMs: number): Promise<Verification[]> {
+    if (limit <= 0) return [];
+
+    const { rows } = await this.pool.query<Verification>(
+      `WITH claimed AS (
+       UPDATE notifications
+          SET status = CASE WHEN status = 'sending' THEN 'verifying' ELSE status END,
+              locked_by = $1,
+              locked_until = now() + $2::interval,
+              updated_at = now()
+        WHERE id IN (
+                SELECT id
+                  FROM notifications
+                 WHERE (status = 'sending' AND locked_until < now())
+                    OR (status IN ('verifying', 'sent') AND verify_at <= now() AND (locked_until IS NULL OR locked_until < now()))
+                 ORDER BY COALESCE(verify_at, locked_until)
+                 LIMIT $3
+                   FOR UPDATE SKIP LOCKED
+              )
+        RETURNING *
+       )
+       SELECT *,
+              EXTRACT(EPOCH FROM (now() - COALESCE(attempted_at, created_at))) * 1000 AS attempt_age_ms,
+              EXTRACT(EPOCH FROM (now() - sent_at)) * 1000 AS sent_age_ms
+         FROM claimed
+        ORDER BY COALESCE(verify_at, locked_until)`,
+      [workerId, ms(leaseMs), limit]
+    );
+    return rows.map((row) => ({ ...row, attempt_age_ms: Number(row.attempt_age_ms), sent_age_ms: row.sent_age_ms === null ? null : Number(row.sent_age_ms) }));
+  }
+
+  /** Not settled yet: look again in `delayMs`, or never (`null`) if we have waited long enough. */
+  async verifyLater(id: string, workerId: string, delayMs: number | null, note?: string): Promise<boolean> {
+    const { rowCount } = await this.pool.query(
+      `UPDATE notifications
+          SET verify_at = CASE WHEN $3::interval IS NULL THEN NULL ELSE now() + $3::interval END,
+              last_error = COALESCE($4, last_error),
+              locked_by = NULL, locked_until = NULL, updated_at = now()
+        WHERE id = $1 AND locked_by = $2 AND status IN ('verifying', 'sent')`,
+      [id, workerId, delayMs === null ? null : ms(delayMs), note ?? null]
+    );
+    return rowCount === 1;
+  }
+
+  /**
+   * Records what the provider says finally happened to a message. Used for
+   * receipts and for lookups alike; neither needs a lease, because the fact is
+   * true whoever holds the row.
+   *
+   * The message is matched by the provider's id, or by our own id echoed back
+   * as `reference` - which is what makes a receipt usable even when it beats
+   * the send's own answer home, or follows a send we never heard back from.
+   */
+  applyOutcome(outcome: ProviderOutcome): Promise<OutcomeResult> {
+    const reference = outcome.reference && UUID.test(outcome.reference) ? outcome.reference : null;
+
+    return transaction(this.pool, async (client) => {
+      const { rows: found } = await client.query<Notification>(
+        "SELECT * FROM notifications WHERE provider_message_id = $1 OR id = $2::uuid ORDER BY (provider_message_id = $1) DESC NULLS LAST LIMIT 1 FOR UPDATE",
+        [outcome.providerMessageId, reference]
+      );
+      const notification = found[0];
+      if (!notification) return "unknown_message";
+      if (FINAL_STATUSES.includes(notification.status)) return "already_final";
+
+      const at = outcome.occurredAt ?? new Date();
+      const { rows } = await client.query<Notification>(
+        `UPDATE notifications
+            SET status = $2,
+                provider_message_id = COALESCE(provider_message_id, $3),
+                sent_at = COALESCE(sent_at, $4),
+                delivered_at = CASE WHEN $2 = 'delivered' THEN $4::timestamptz END,
+                bounced_at = CASE WHEN $2 = 'bounced' THEN $4::timestamptz END,
+                last_error = CASE WHEN $2 = 'bounced' THEN $5 END,
+                verify_at = NULL, locked_by = NULL, locked_until = NULL, updated_at = now()
+          WHERE id = $1
+          RETURNING *`,
+        [notification.id, outcome.status, outcome.providerMessageId, at, outcome.reason ?? "bounced"]
+      );
+      await this.recordEvent(client, `notification.${outcome.status}`, rows[0]!);
+      return "applied";
+    });
   }
 
   // --- Webhook outbox --------------------------------------------------------
@@ -233,27 +380,33 @@ export class NotificationStore {
     await this.pool.query("UPDATE webhook_events SET abandoned_at = now(), locked_until = NULL, last_error = $2 WHERE id = $1", [id, error]);
   }
 
+  // --- Introspection ---------------------------------------------------------
+
   async stats(): Promise<QueueStats> {
-    const { rows } = await this.pool.query<Record<keyof QueueStats, string>>(
-      `SELECT
-         (SELECT count(*) FROM notifications WHERE status = 'queued')  AS queued,
-         (SELECT count(*) FROM notifications WHERE status = 'sending') AS sending,
-         (SELECT count(*) FROM notifications WHERE status = 'sent')    AS sent,
-         (SELECT count(*) FROM notifications WHERE status = 'failed')  AS failed,
-         (SELECT COALESCE(EXTRACT(EPOCH FROM now() - min(next_attempt_at)), 0)
-            FROM notifications WHERE status = 'queued' AND next_attempt_at <= now()) AS oldest_due_seconds,
-         (SELECT count(*) FROM webhook_events WHERE delivered_at IS NULL AND abandoned_at IS NULL) AS webhooks_pending,
-         (SELECT count(*) FROM webhook_events WHERE abandoned_at IS NOT NULL) AS webhooks_abandoned`
+    const { rows } = await this.pool.query<{ status: NotificationStatus; total: string }>(
+      "SELECT status, count(*) AS total FROM notifications GROUP BY status"
     );
-    const row = rows[0]!;
+    const counts = Object.fromEntries(rows.map((row) => [row.status, Number(row.total)])) as Partial<Record<NotificationStatus, number>>;
+
+    const { rows: extra } = await this.pool.query<{ oldest: string; pending: string; abandoned: string }>(
+      `SELECT
+         (SELECT COALESCE(EXTRACT(EPOCH FROM now() - min(next_attempt_at)), 0)
+            FROM notifications WHERE status = 'queued' AND next_attempt_at <= now()) AS oldest,
+         (SELECT count(*) FROM webhook_events WHERE delivered_at IS NULL AND abandoned_at IS NULL) AS pending,
+         (SELECT count(*) FROM webhook_events WHERE abandoned_at IS NOT NULL) AS abandoned`
+    );
+
     return {
-      queued: Number(row.queued),
-      sending: Number(row.sending),
-      sent: Number(row.sent),
-      failed: Number(row.failed),
-      oldest_due_seconds: Math.round(Number(row.oldest_due_seconds)),
-      webhooks_pending: Number(row.webhooks_pending),
-      webhooks_abandoned: Number(row.webhooks_abandoned),
+      queued: counts.queued ?? 0,
+      sending: counts.sending ?? 0,
+      verifying: counts.verifying ?? 0,
+      sent: counts.sent ?? 0,
+      delivered: counts.delivered ?? 0,
+      bounced: counts.bounced ?? 0,
+      failed: counts.failed ?? 0,
+      oldest_due_seconds: Math.round(Number(extra[0]!.oldest)),
+      webhooks_pending: Number(extra[0]!.pending),
+      webhooks_abandoned: Number(extra[0]!.abandoned),
     };
   }
 
@@ -281,6 +434,8 @@ export function summarize(notification: Notification) {
     last_error: notification.last_error,
     created_at: notification.created_at.toISOString(),
     sent_at: notification.sent_at?.toISOString() ?? null,
+    delivered_at: notification.delivered_at?.toISOString() ?? null,
+    bounced_at: notification.bounced_at?.toISOString() ?? null,
     failed_at: notification.failed_at?.toISOString() ?? null,
   };
 }

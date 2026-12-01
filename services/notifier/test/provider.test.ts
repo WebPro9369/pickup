@@ -1,40 +1,103 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { FakeEmailProvider, ProviderError, type Chaos } from "../src/provider.ts";
+import { MailroomClient, ProviderError } from "../src/provider.ts";
 
-const calm: Chaos = { failureRate: 0, ghostRate: 0, minLatencyMs: 0, maxLatencyMs: 0 };
-const email = { to: "maya@example.com", subject: "Hi", body: "Hello" };
+const email = { to: "maya@example.com", subject: "Hi", body: "Hello", reference: "ntf-1" };
 
-test("a healthy provider delivers to the outbox", async () => {
-  const provider = new FakeEmailProvider(calm);
+interface Call {
+  url: string;
+  init: RequestInit;
+}
 
-  const sent = await provider.send(email);
+/** A client whose HTTP calls are answered by `respond`. */
+function client(respond: (call: Call) => Response | Promise<Response>) {
+  const calls: Call[] = [];
+  const request = (async (url: string | URL | Request, init: RequestInit = {}) => {
+    const call = { url: String(url), init };
+    calls.push(call);
+    return respond(call);
+  }) as typeof fetch;
+  return { provider: new MailroomClient({ url: "http://mailroom.test/", apiKey: "key", lookupTimeoutMs: 50 }, request), calls };
+}
 
-  assert.match(sent.providerMessageId, /^msg_/);
-  assert.deepEqual(provider.outbox().map((message) => message.to), ["maya@example.com"]);
+const json = (status: number, body: unknown, headers: Record<string, string> = {}) =>
+  new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", ...headers } });
+
+const failure = async (work: Promise<unknown>): Promise<ProviderError> => {
+  try {
+    await work;
+  } catch (error) {
+    assert.ok(error instanceof ProviderError, `expected a ProviderError, got ${String(error)}`);
+    return error;
+  }
+  throw new Error("expected the call to fail");
+};
+
+test("send posts the e-mail with our reference and returns the provider's id", async () => {
+  const { provider, calls } = client(() => json(202, { id: "msg_1", status: "accepted" }));
+
+  assert.deepEqual(await provider.send(email), { id: "msg_1" });
+
+  assert.equal(calls[0]!.url, "http://mailroom.test/v1/messages");
+  assert.deepEqual(JSON.parse(String(calls[0]!.init.body)), email);
+  assert.equal((calls[0]!.init.headers as Record<string, string>).Authorization, "Bearer key");
 });
 
-test("a failing provider delivers nothing", async () => {
-  const provider = new FakeEmailProvider({ ...calm, failureRate: 1 });
+test("send classifies the provider's answers by what is safe to do next", async () => {
+  const cases: Array<[Response, string, number?]> = [
+    [json(503, { error: "temporarily_unavailable" }), "temporary"],
+    [json(500, {}), "temporary"],
+    [json(401, {}), "temporary"], // our credentials, not this message: a deploy may fix it
+    [json(422, { error: "invalid_recipient", message: "nobody@invalid.test cannot receive mail" }), "permanent"],
+    [json(400, {}), "permanent"],
+    [json(429, { error: "rate_limited", retry_after_ms: 350 }), "rate_limited", 350],
+    [json(429, {}, { "retry-after": "2" }), "rate_limited", 2000],
+  ];
 
-  await assert.rejects(provider.send(email), ProviderError);
-  assert.equal(provider.outbox().length, 0);
+  for (const [response, kind, retryAfterMs] of cases) {
+    const error = await failure(client(() => response).provider.send(email));
+    assert.equal(error.kind, kind, `HTTP ${response.status}`);
+    assert.equal(error.retryAfterMs, retryAfterMs);
+  }
 });
 
-test("a ghosting provider delivers but never answers", async () => {
-  const provider = new FakeEmailProvider({ ...calm, ghostRate: 1 });
+test("send: a refused connection is temporary - the request never left", async () => {
+  const refused = Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNREFUSED" } });
+  const { provider } = client(() => Promise.reject(refused));
 
-  await assert.rejects(provider.send(email, AbortSignal.timeout(20)), { name: "AbortError" });
-  assert.equal(provider.outbox().length, 1);
+  assert.equal((await failure(provider.send(email))).kind, "temporary");
 });
 
-test("the outcome follows the dice: fail, then ghost, then succeed", async () => {
-  const rolls = [0.05, 0, 0.15, 0, 0.9, 0];
-  const provider = new FakeEmailProvider({ ...calm, failureRate: 0.1, ghostRate: 0.1 }, () => rolls.shift() ?? 0);
+test("send: a timeout, a dropped connection or an unreadable acceptance is unknown", async () => {
+  const hung = client((call) => new Promise<Response>((_resolve, reject) => call.init.signal!.addEventListener("abort", () => reject(call.init.signal!.reason))));
+  assert.equal((await failure(hung.provider.send(email, AbortSignal.timeout(10)))).kind, "unknown");
 
-  await assert.rejects(provider.send(email), ProviderError);
-  await assert.rejects(provider.send(email, AbortSignal.timeout(20)), { name: "AbortError" });
-  await provider.send(email);
+  const reset = Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNRESET" } });
+  assert.equal((await failure(client(() => Promise.reject(reset)).provider.send(email))).kind, "unknown");
 
-  assert.equal(provider.outbox().length, 2);
+  const garbled = client(() => new Response("<html>gateway</html>", { status: 202 }));
+  assert.equal((await failure(garbled.provider.send(email))).kind, "unknown");
+});
+
+test("get returns the message, or null when the provider does not know it", async () => {
+  const known = client(() => json(200, { id: "msg_1", status: "bounced", bounce_reason: "mailbox does not exist", settled_at: "2026-01-01T10:00:00.000Z" }));
+  assert.deepEqual(await known.provider.get("msg_1"), { id: "msg_1", status: "bounced", bounceReason: "mailbox does not exist", settledAt: "2026-01-01T10:00:00.000Z" });
+  assert.equal(known.calls[0]!.url, "http://mailroom.test/v1/messages/msg_1");
+
+  assert.equal(await client(() => json(404, { error: "not_found" })).provider.get("msg_x"), null);
+});
+
+test("search asks by reference and maps the results", async () => {
+  const { provider, calls } = client(() => json(200, { messages: [{ id: "msg_1", status: "accepted", bounce_reason: null, settled_at: null }] }));
+
+  assert.deepEqual(await provider.search("ntf 1&x"), [{ id: "msg_1", status: "accepted", bounceReason: null, settledAt: null }]);
+  assert.equal(calls[0]!.url, "http://mailroom.test/v1/messages?reference=ntf%201%26x");
+});
+
+test("a failed lookup is always temporary: reads are safe to repeat", async () => {
+  assert.equal((await failure(client(() => json(503, {})).provider.search("ntf-1"))).kind, "temporary");
+  assert.equal((await failure(client(() => Promise.reject(new TypeError("fetch failed"))).provider.get("msg_1"))).kind, "temporary");
+
+  const hung = client((call) => new Promise<Response>((_resolve, reject) => call.init.signal!.addEventListener("abort", () => reject(call.init.signal!.reason))));
+  assert.equal((await failure(hung.provider.search("ntf-1"))).kind, "temporary", "lookups time out on their own");
 });

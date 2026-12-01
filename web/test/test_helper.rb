@@ -4,6 +4,8 @@ require "rails/test_help"
 require "webmock/minitest"
 
 # Tests never talk to the real Node services: stub them with WebMock.
+# One notifier instance keeps the stubs simple; NotifierTest covers having several.
+Rails.configuration.x.notifier.urls = [ "http://localhost:4002" ]
 WebMock.disable_net_connect!(allow_localhost: false)
 
 module ServiceStubs

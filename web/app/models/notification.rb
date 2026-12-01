@@ -1,18 +1,22 @@
 # One e-mail we asked the notifier to send, and what became of it.
 #
-#   pending   created here, not yet handed to the notifier
-#   accepted  the notifier has queued it (it answered 202)
-#   sent      the notifier reports the provider took it        (webhook)
-#   failed    the notifier gave up after its own retries       (webhook)
-#   rejected  the notifier refused the request (e.g. unknown template)
+#   pending    created here, not yet handed to the notifier
+#   accepted   the notifier has queued it (it answered 202)
+#   sent       the e-mail provider took it; delivery is still to come   (webhook)
+#   delivered  it reached the recipient's mailbox                       (webhook)
+#   bounced    the provider could not deliver it, e.g. no such mailbox  (webhook)
+#   failed     the notifier gave up without the provider taking it      (webhook)
+#   rejected   the notifier refused the request (e.g. unknown template)
 #
-# The notifier delivers in the background and reports the outcome by webhook
+# The notifier works in the background and reports each step by webhook
 # (Internal::NotificationEventsController). Webhooks are at-least-once and
-# unordered, so every transition here is safe to apply twice and never moves a
-# notification backwards.
+# unordered - "delivered" can arrive before "sent" - so every transition here
+# is safe to apply twice and a notification only ever moves forwards.
 class Notification < ApplicationRecord
-  STATUSES = %w[pending accepted sent failed rejected].freeze
-  FINAL_STATUSES = %w[sent failed rejected].freeze
+  # In order of progress. A notification never moves to a lower rank.
+  PROGRESS = { "pending" => 0, "accepted" => 1, "sent" => 2, "delivered" => 3, "bounced" => 3, "failed" => 3, "rejected" => 3 }.freeze
+  STATUSES = PROGRESS.keys.freeze
+  FINAL_STATUSES = %w[delivered bounced failed rejected].freeze
 
   belongs_to :user
 
@@ -34,8 +38,8 @@ class Notification < ApplicationRecord
     FINAL_STATUSES.include?(status)
   end
 
-  # The notifier queued it. The webhook for the outcome may already have
-  # arrived (it races with the HTTP response), in which case only the id is new.
+  # The notifier queued it. A webhook may already have arrived (it races with
+  # the HTTP response), in which case only the id is new.
   def accepted!(notifier_id)
     with_lock do
       self.notifier_id ||= notifier_id
@@ -48,13 +52,16 @@ class Notification < ApplicationRecord
     with_lock { update!(status: "rejected", last_error: reason, failed_at: Time.current) unless final? }
   end
 
-  # Applies a "notification.sent" / "notification.failed" webhook.
+  # Applies a status webhook: "sent", "delivered", "bounced" or "failed".
   def record_outcome!(status:, at:, error: nil)
     with_lock do
-      next if final?
+      next if final? || !PROGRESS.key?(status) || PROGRESS[status] <= PROGRESS[self.status]
 
       case status
       when "sent" then update!(status: "sent", sent_at: at, last_error: nil)
+      # Being delivered implies having been sent, even if we never heard so.
+      when "delivered" then update!(status: "delivered", delivered_at: at, sent_at: sent_at || at, last_error: nil)
+      when "bounced" then update!(status: "bounced", bounced_at: at, sent_at: sent_at || at, last_error: error)
       when "failed" then update!(status: "failed", failed_at: at, last_error: error)
       end
     end

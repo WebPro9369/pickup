@@ -1,6 +1,5 @@
 import type { FastifyServerOptions } from "fastify";
 import { loggerOptions } from "./logging.ts";
-import type { Chaos } from "./provider.ts";
 
 export interface DatabaseConfig {
   host?: string;
@@ -27,10 +26,28 @@ export interface WorkerConfig {
   backoffCapMs: number;
   /** How long we wait for the provider before giving up on a send. */
   providerTimeoutMs: number;
+  /**
+   * How long after a send the provider's search is guaranteed to show the message.
+   * Until then, "not found" proves nothing. Must be at least the provider's promise.
+   */
+  lookupSlaMs: number;
+  /** How long to wait for a delivery receipt before asking the provider ourselves. */
+  receiptTimeoutMs: number;
+  /** How long to keep asking before leaving a notification as "sent, never confirmed". */
+  receiptGiveUpMs: number;
+}
+
+export interface ProviderConfig {
+  url: string;
+  apiKey: string;
+  /** Secret the provider signs its delivery receipts with. */
+  receiptSecret: string;
+  /** Timeout for status lookups (reads), which are safe to repeat. */
+  lookupTimeoutMs: number;
 }
 
 export interface RateLimitConfig {
-  /** Sends per second the provider lets us make, averaged. */
+  /** Sends per second the provider lets us make, averaged - across every notifier instance. */
   perSecond: number;
   /** How many sends may go out back to back before the average applies. */
   burst: number;
@@ -41,6 +58,8 @@ export interface BreakerConfig {
   failureThreshold: number;
   /** How long the breaker stays open before letting one trial send through. */
   cooldownMs: number;
+  /** If the instance running the trial has not reported back after this long, another may take over. */
+  trialTimeoutMs: number;
 }
 
 export interface WebhookConfig {
@@ -56,6 +75,8 @@ export interface WebhookConfig {
 }
 
 export interface Config {
+  /** Names this instance in leases and logs. Several instances share one database. */
+  instance: string;
   port: number;
   /** Bearer token Rails presents on every request. */
   internalToken: string;
@@ -64,8 +85,7 @@ export interface Config {
   rateLimit: RateLimitConfig;
   breaker: BreakerConfig;
   webhook: WebhookConfig;
-  /** How the fake provider misbehaves. Can be changed at runtime through PUT /chaos. */
-  chaos: Chaos;
+  provider: ProviderConfig;
   logger: FastifyServerOptions["logger"];
 }
 
@@ -83,11 +103,12 @@ export function loadDatabaseConfig(env: NodeJS.ProcessEnv = process.env): Databa
   };
 }
 
-// Defaults match web/config/initializers/services.rb. The provider is a little
-// unreliable out of the box, like a real one on a bad day.
+// Defaults match web/config/initializers/services.rb and services/mailroom/src/config.ts.
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
+  const port = number(env.PORT, 4002);
   return {
-    port: number(env.PORT, 4002),
+    instance: env.NOTIFIER_INSTANCE ?? `notifier-${port}`,
+    port,
     internalToken: env.INTERNAL_API_TOKEN ?? "dev-internal-token",
     database: loadDatabaseConfig(env),
     worker: {
@@ -98,14 +119,20 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       backoffBaseMs: number(env.WORKER_BACKOFF_BASE_MS, 1000),
       backoffCapMs: number(env.WORKER_BACKOFF_CAP_MS, 60_000),
       providerTimeoutMs: number(env.PROVIDER_TIMEOUT_MS, 1500),
+      lookupSlaMs: number(env.PROVIDER_LOOKUP_SLA_MS, 5000),
+      receiptTimeoutMs: number(env.RECEIPT_TIMEOUT_MS, 10_000),
+      receiptGiveUpMs: number(env.RECEIPT_GIVE_UP_MS, 5 * 60_000),
     },
+    // A notch below what the provider allows (5/s, burst 10): our clock and its clock
+    // are not the same clock, and running right at the limit means tripping it now and then.
     rateLimit: {
-      perSecond: number(env.PROVIDER_RATE_PER_SECOND, 5),
-      burst: number(env.PROVIDER_RATE_BURST, 10),
+      perSecond: number(env.PROVIDER_RATE_PER_SECOND, 4.5),
+      burst: number(env.PROVIDER_RATE_BURST, 8),
     },
     breaker: {
       failureThreshold: number(env.BREAKER_FAILURE_THRESHOLD, 5),
       cooldownMs: number(env.BREAKER_COOLDOWN_MS, 10_000),
+      trialTimeoutMs: number(env.BREAKER_TRIAL_TIMEOUT_MS, 15_000),
     },
     webhook: {
       url: env.WEBHOOK_URL ?? "http://localhost:3000/internal/notification_events",
@@ -116,11 +143,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       backoffBaseMs: number(env.WEBHOOK_BACKOFF_BASE_MS, 1000),
       backoffCapMs: number(env.WEBHOOK_BACKOFF_CAP_MS, 60_000),
     },
-    chaos: {
-      failureRate: number(env.PROVIDER_FAILURE_RATE, 0.15),
-      ghostRate: number(env.PROVIDER_GHOST_RATE, 0.05),
-      minLatencyMs: number(env.PROVIDER_MIN_LATENCY_MS, 30),
-      maxLatencyMs: number(env.PROVIDER_MAX_LATENCY_MS, 400),
+    provider: {
+      url: env.MAILROOM_URL ?? "http://localhost:4010",
+      apiKey: env.MAILROOM_API_KEY ?? "dev-mailroom-key",
+      receiptSecret: env.MAILROOM_RECEIPT_SECRET ?? "dev-mailroom-receipt-secret",
+      lookupTimeoutMs: number(env.PROVIDER_LOOKUP_TIMEOUT_MS, 2000),
     },
     logger: loggerOptions(env),
   };

@@ -1,6 +1,12 @@
 require "test_helper"
 
 class NotificationTest < ActiveSupport::TestCase
+  AT = Time.zone.parse("2026-01-01 10:00:00")
+
+  def pending_notification
+    Notification.create!(user: users(:leo), template: "event_cancelled")
+  end
+
   test "deliver_later records the notification and enqueues its hand-over" do
     notification = Notification.deliver_later(user_id: users(:leo).id, template: "event_cancelled", data: { event_title: "Run" })
 
@@ -10,43 +16,74 @@ class NotificationTest < ActiveSupport::TestCase
   end
 
   test "accepted! stores the notifier's id" do
-    notification = Notification.create!(user: users(:leo), template: "event_cancelled")
+    notification = pending_notification
 
-    notification.accepted!("33333333-3333-4333-8333-333333333333")
+    notification.accepted!("44444444-4444-4444-8444-444444444444")
 
     assert notification.reload.accepted?
-    assert_equal "33333333-3333-4333-8333-333333333333", notification.notifier_id
+    assert_equal "44444444-4444-4444-8444-444444444444", notification.notifier_id
     assert_not_nil notification.accepted_at
   end
 
-  test "accepted! arriving after the outcome keeps the outcome" do
-    notification = Notification.create!(user: users(:leo), template: "event_cancelled")
-    notification.record_outcome!(status: "sent", at: Time.current)
+  test "accepted! arriving after a webhook keeps the further status" do
+    notification = pending_notification
+    notification.record_outcome!(status: "sent", at: AT)
 
-    notification.accepted!("33333333-3333-4333-8333-333333333333")
+    notification.accepted!("44444444-4444-4444-8444-444444444444")
 
     assert notification.reload.sent?, "the webhook won the race with the HTTP response"
-    assert_equal "33333333-3333-4333-8333-333333333333", notification.notifier_id
+    assert_equal "44444444-4444-4444-8444-444444444444", notification.notifier_id
   end
 
-  test "record_outcome! marks sent and failed" do
-    at = Time.zone.parse("2026-01-01 10:00:00")
+  test "record_outcome! follows a notification through sent to delivered" do
+    notification = notifications(:accepted)
 
-    notifications(:accepted).record_outcome!(status: "sent", at: at)
-    assert_equal [ "sent", at ], notifications(:accepted).reload.values_at(:status, :sent_at)
+    notification.record_outcome!(status: "sent", at: AT)
+    assert_equal [ "sent", AT ], notification.reload.values_at(:status, :sent_at)
+    assert_not notification.final?
 
-    failed = Notification.create!(user: users(:leo), template: "event_cancelled", status: "accepted")
-    failed.record_outcome!(status: "failed", at: at, error: "Provider answered 503")
-    assert_equal [ "failed", at, "Provider answered 503" ], failed.reload.values_at(:status, :failed_at, :last_error)
+    notification.record_outcome!(status: "delivered", at: AT + 2.seconds)
+    assert_equal [ "delivered", AT + 2.seconds, AT ], notification.reload.values_at(:status, :delivered_at, :sent_at)
+    assert notification.final?
+  end
+
+  test "record_outcome! records a bounce and a failure with their reasons" do
+    bounced = notifications(:sent)
+    bounced.record_outcome!(status: "bounced", at: AT, error: "mailbox does not exist")
+    assert_equal [ "bounced", AT, "mailbox does not exist" ], bounced.reload.values_at(:status, :bounced_at, :last_error)
+
+    failed = notifications(:accepted)
+    failed.record_outcome!(status: "failed", at: AT, error: "provider answered 503")
+    assert_equal [ "failed", AT, "provider answered 503" ], failed.reload.values_at(:status, :failed_at, :last_error)
+  end
+
+  test "webhooks out of order: delivered before sent is delivered, and a late sent changes nothing" do
+    notification = notifications(:accepted)
+
+    notification.record_outcome!(status: "delivered", at: AT)
+    assert_equal [ "delivered", AT, AT ], notification.reload.values_at(:status, :delivered_at, :sent_at)
+
+    assert_no_changes -> { notification.reload.attributes } do
+      notification.record_outcome!(status: "sent", at: AT - 1.second)
+    end
+  end
+
+  test "the same webhook twice changes nothing the second time" do
+    notification = notifications(:accepted)
+    notification.record_outcome!(status: "sent", at: AT)
+
+    assert_no_changes -> { notification.reload.attributes } do
+      notification.record_outcome!(status: "sent", at: AT + 1.minute)
+    end
   end
 
   test "a final status is never overwritten" do
-    sent = notifications(:sent)
+    delivered = notifications(:delivered)
 
-    assert_no_changes -> { sent.reload.attributes } do
-      sent.record_outcome!(status: "failed", at: Time.current, error: "late and contradictory")
-      sent.record_outcome!(status: "sent", at: 1.hour.from_now)
-      sent.rejected!("nope")
+    assert_no_changes -> { delivered.reload.attributes } do
+      delivered.record_outcome!(status: "bounced", at: Time.current, error: "late and contradictory")
+      delivered.record_outcome!(status: "failed", at: Time.current, error: "late and contradictory")
+      delivered.rejected!("nope")
     end
   end
 

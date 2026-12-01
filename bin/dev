@@ -1,9 +1,14 @@
 #!/usr/bin/env bash
 # Sets up whatever is missing, then runs the whole system:
-#   web       Rails app                 http://localhost:3000
-#   jobs      Solid Queue worker
-#   realtime  WebSocket gateway (Node)  http://localhost:4001
-#   notifier  E-mail queue (Node)       http://localhost:4002
+#   web         Rails app                          http://localhost:3000
+#   jobs        Solid Queue worker
+#   realtime    WebSocket gateway (Node)           http://localhost:4001
+#   notifier-a  E-mail queue, instance 1 (Node)    http://localhost:4002
+#   notifier-b  E-mail queue, instance 2 (Node)    http://localhost:4003
+#   mailroom    Pretend e-mail provider (Node)     http://localhost:4010
+#
+# The two notifier instances share one queue, one rate limit and one circuit
+# breaker; mailroom stands in for the third-party API they both call.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -11,9 +16,11 @@ bin/setup
 if [ -f .env ]; then set -a; . ./.env; set +a; fi
 
 exec npx concurrently \
-  --names web,jobs,realtime,notifier \
-  --prefix-colors green,yellow,cyan,magenta \
+  --names web,jobs,realtime,notifier-a,notifier-b,mailroom \
+  --prefix-colors green,yellow,cyan,magenta,blue,gray \
   "cd web && bin/rails server -p ${WEB_PORT:-3000}" \
   "cd web && bin/jobs" \
   "PORT=4001 npm run dev --silent -w @pickup/realtime" \
-  "PORT=4002 npm run dev --silent -w @pickup/notifier"
+  "PORT=4002 npm run dev --silent -w @pickup/notifier" \
+  "PORT=4003 npm run dev --silent -w @pickup/notifier" \
+  "PORT=4010 npm run dev --silent -w @pickup/mailroom"

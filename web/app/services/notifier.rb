@@ -7,7 +7,7 @@ module Notifier
 
   # Asks the notifier to send `template` to `user`. It answers as soon as the
   # notification is queued: { "id" => "<uuid>", "status" => "queued" }.
-  # `reference` is echoed back in the status webhook so we can find our record.
+  # `reference` is echoed back in the status webhooks so we can find our record.
   def deliver(user:, template:, data: {}, reference: nil)
     client.post("/notifications", {
       to: { user_id: user.id, email: user.email, name: user.name },
@@ -33,9 +33,12 @@ module Notifier
     ActiveSupport::SecurityUtils.secure_compare(expected, parts["v1"])
   end
 
+  # The notifier runs as several identical instances sharing one queue, so any
+  # of them can take a request. We pick one at random; if it is down the job
+  # retries and, sooner or later, picks another.
   def client
     ServiceClient.new(
-      base_url: Rails.configuration.x.notifier.url,
+      base_url: Rails.configuration.x.notifier.urls.sample,
       token: Rails.configuration.x.internal_api_token,
       read_timeout: 2
     )

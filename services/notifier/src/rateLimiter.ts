@@ -1,64 +1,116 @@
-import { setTimeout as sleep } from "node:timers/promises";
+import type pg from "pg";
+
+export interface Grant {
+  /** How many sends may start now; between 0 and what was asked for. */
+  granted: number;
+  /** If fewer were granted than asked for: how long until asking again is worthwhile. */
+  retryInMs: number;
+}
 
 /**
- * Token bucket. The bucket holds up to `burst` tokens and refills at
- * `perSecond`; every send takes one. An empty bucket makes callers wait their
- * turn rather than fail, so a backlog drains at the provider's pace.
+ * A token bucket that lives in Postgres, so that every notifier instance draws
+ * from the same allowance.
  *
- * In-process: two notifier instances would each get the full allowance.
+ * The bucket holds up to `burst` tokens and refills at `perSecond`. Each send
+ * costs one. Workers ask for as many tokens as they have free slots *before*
+ * claiming work, claim exactly that many notifications, and give back whatever
+ * they could not use - so nothing sits claimed-but-waiting, and the cost is one
+ * round trip per batch rather than per e-mail.
+ *
+ * All arithmetic uses the database clock, in one statement, under the row lock.
  */
-export class RateLimiter {
-  private tokens: number;
-  private refilledAt: number;
-  /** Tail of the queue of waiting callers; keeps them first come, first served. */
-  private queue: Promise<unknown> = Promise.resolve();
+export class SharedRateLimiter {
+  private readonly pool: pg.Pool;
+  private readonly name: string;
   private readonly perSecond: number;
   private readonly burst: number;
-  private readonly now: () => number;
+  private ready: Promise<unknown> | null = null;
 
-  constructor(options: { perSecond: number; burst: number }, now: () => number = () => performance.now()) {
+  constructor(pool: pg.Pool, name: string, options: { perSecond: number; burst: number }) {
+    this.pool = pool;
+    this.name = name;
     this.perSecond = options.perSecond;
     this.burst = Math.max(options.burst, 1);
-    this.now = now;
-    this.tokens = this.burst;
-    this.refilledAt = now();
   }
 
-  /** Takes a token if one is available right now. */
-  tryTake(): boolean {
-    this.refill();
-    if (this.tokens < 1) return false;
+  async acquire(wanted: number): Promise<Grant> {
+    if (wanted <= 0) return { granted: 0, retryInMs: 0 };
+    await this.ensureBucket();
 
-    this.tokens -= 1;
-    return true;
+    const { rows } = await this.pool.query<{ granted: number; available: number; blocked_ms: number }>(
+      `WITH bucket AS (
+         SELECT name,
+                LEAST($3::float8, tokens + EXTRACT(EPOCH FROM (clock_timestamp() - refilled_at)) * $2::float8) AS available,
+                GREATEST(EXTRACT(EPOCH FROM (blocked_until - clock_timestamp())) * 1000, 0)::float8 AS blocked_ms
+           FROM rate_limits
+          WHERE name = $1
+            FOR UPDATE
+       ), decision AS (
+         SELECT name, available, blocked_ms,
+                CASE WHEN blocked_ms > 0 THEN 0 ELSE LEAST($4::int, FLOOR(GREATEST(available, 0))::int) END AS granted
+           FROM bucket
+       ), taken AS (
+         UPDATE rate_limits r
+            SET tokens = d.available - d.granted, refilled_at = clock_timestamp()
+           FROM decision d
+          WHERE r.name = d.name
+       )
+       SELECT granted, available, blocked_ms FROM decision`,
+      [this.name, this.perSecond, this.burst, wanted]
+    );
+    const { granted, available, blocked_ms: blockedMs } = rows[0]!;
+
+    if (granted >= wanted) return { granted, retryInMs: 0 };
+    // Wait out a block, or until the next whole token has trickled in.
+    const untilNextToken = ((1 - (available - granted)) / this.perSecond) * 1000;
+    return { granted, retryInMs: Math.ceil(blockedMs > 0 ? blockedMs : untilNextToken) };
   }
 
-  /** Milliseconds until the next token, 0 if one is available. */
-  waitMs(): number {
-    this.refill();
-    return this.tokens >= 1 ? 0 : Math.ceil(((1 - this.tokens) / this.perSecond) * 1000);
+  /** Returns tokens that were acquired but not used. */
+  async refund(count: number): Promise<void> {
+    if (count <= 0) return;
+    await this.pool.query("UPDATE rate_limits SET tokens = LEAST($2::float8, tokens + $3) WHERE name = $1", [this.name, this.burst, count]);
   }
 
-  /** Resolves once a token has been taken. Rejects with the signal's reason if aborted while waiting. */
-  take(signal?: AbortSignal): Promise<void> {
-    const turn = this.queue.then(async () => {
-      while (!this.tryTake()) {
-        await sleep(this.waitMs(), undefined, { signal });
-      }
-    });
-    // A caller that gives up must not block the callers behind it.
-    this.queue = turn.catch(() => {});
-    return turn;
+  /**
+   * The provider answered "too many requests": our idea of its limit is wrong,
+   * or we are not its only caller. Everyone stops for `ms` and starts from empty.
+   */
+  async penalize(ms: number): Promise<void> {
+    await this.ensureBucket();
+    await this.pool.query(
+      // Refilling starts when the block ends, not now: dating `refilled_at` in the
+      // future makes the usual formula yield nothing until then.
+      `UPDATE rate_limits
+          SET blocked_until = GREATEST(COALESCE(blocked_until, clock_timestamp()), clock_timestamp() + $2::interval),
+              refilled_at   = GREATEST(COALESCE(blocked_until, clock_timestamp()), clock_timestamp() + $2::interval),
+              tokens = LEAST(tokens, 0)
+        WHERE name = $1`,
+      [this.name, `${Math.max(Math.round(ms), 0)} milliseconds`]
+    );
   }
 
-  available(): number {
-    this.refill();
-    return Math.floor(this.tokens);
+  /** Whole tokens available right now (0 while blocked). For /stats. */
+  async available(): Promise<number> {
+    await this.ensureBucket();
+    const { rows } = await this.pool.query<{ available: number }>(
+      `SELECT CASE WHEN blocked_until > clock_timestamp() THEN 0
+                   ELSE FLOOR(GREATEST(LEAST($3::float8, tokens + EXTRACT(EPOCH FROM (clock_timestamp() - refilled_at)) * $2::float8), 0))
+              END::int AS available
+         FROM rate_limits WHERE name = $1`,
+      [this.name, this.perSecond, this.burst]
+    );
+    return rows[0]?.available ?? 0;
   }
 
-  private refill(): void {
-    const now = this.now();
-    this.tokens = Math.min(this.burst, this.tokens + ((now - this.refilledAt) / 1000) * this.perSecond);
-    this.refilledAt = now;
+  /** Creates the bucket, full, the first time anyone uses it. */
+  private ensureBucket(): Promise<unknown> {
+    this.ready ??= this.pool
+      .query("INSERT INTO rate_limits (name, tokens) VALUES ($1, $2) ON CONFLICT (name) DO NOTHING", [this.name, this.burst])
+      .catch((error: unknown) => {
+        this.ready = null;
+        throw error;
+      });
+    return this.ready;
   }
 }

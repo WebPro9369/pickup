@@ -1,53 +1,127 @@
 # notifier
 
-Turns "tell this user about that" into an e-mail — reliably, in the background.
+Turns "tell this user about that" into an e-mail — reliably, in the background, on as many instances
+as you care to run.
 
 Rails posts a notification and gets an answer in milliseconds. The notifier stores it in its own
-Postgres database, and a worker delivers it through an e-mail provider that is slow, flaky and rate
-limited. When the outcome is final, the notifier tells Rails with a signed webhook.
+Postgres database; workers deliver it through an e-mail provider that is slow, flaky, rate limited
+and sometimes silent; and Rails is told, by signed webhook, when the e-mail is sent and when it is
+delivered or bounces.
 
 ```
-npm run dev -w @pickup/notifier        # node --watch, port 4002
+npm run dev -w @pickup/notifier        # node --watch, port 4002 (bin/dev runs a second one on 4003)
 npm test -w @pickup/notifier           # needs Postgres; creates pickup_notifier_test on first run
 npm run db:setup -w @pickup/notifier   # create the database and run migrations (bin/setup does this)
 ```
 
-## How a notification travels
+The provider is [`services/mailroom`](../mailroom/README.md), a local stand-in for a third-party
+API. Read its README as you would a vendor's documentation: this service is built around exactly
+what it promises and what it doesn't.
+
+## The life of a notification
 
 ```
-POST /notifications ──▶ notifications table ──▶ DeliveryWorker ──▶ provider
-     202 queued            status: queued          │   ▲
-                                                   │   └─ refused / timed out: back to queued,
-                                                   │      next_attempt_at = now + backoff
-                                                   ▼
-                              sent, or failed after maxAttempts
-                                                   │  (same transaction)
-                                                   ▼
-                              webhook_events table ──▶ WebhookDispatcher ──▶ Rails
+                 ┌────────── temporary failure: backoff, try again ──────────┐
+                 ▼                                                           │
+ POST ──▶ queued ──claim──▶ sending ──accepted──▶ sent ──receipt / lookup──▶ delivered
+ 202                          │  │                 ▲                    └──▶ bounced
+                              │  └─ no answer ─▶ verifying ─ found ──┘
+                              │                      └─ not found ──▶ queued (retry) or failed
+                              └─ rejected for good, or out of attempts ──▶ failed
 ```
 
-| Stage | What happens | Where |
+| Status | Meaning |
+| --- | --- |
+| `queued` | Waiting for its turn, or for a retry's backoff to pass. |
+| `sending` | A worker holds the lease and is calling the provider. |
+| `verifying` | The send's outcome is **unknown**. It is not retried until the provider has been asked. |
+| `sent` | The provider accepted it. Delivery is not yet confirmed. |
+| `delivered` / `bounced` | What finally happened, from a receipt or from asking. Final. |
+| `failed` | The provider never took it: rejected for good, or out of attempts. Final. |
+
+## How it works
+
+Each worker pass (`src/worker.ts`) uses its free slots for two things.
+
+**1. Verify.** It claims notifications whose fate has to be looked up: sends that timed out, rows
+left in `sending` by a worker whose lease expired, and `sent` rows whose receipt is overdue. Lookups
+have no side effects and don't use the send allowance.
+
+**2. Send.** For the notifications that are due it:
+
+1. asks the **shared circuit breaker** how many sends may start;
+2. takes that many tokens from the **shared rate limiter**;
+3. claims exactly that many rows with `FOR UPDATE SKIP LOCKED`, stamping a **lease**
+   (`locked_by`, `locked_until`), and refunds tokens it could not use;
+4. calls the provider with a timeout and acts on the answer:
+
+| Provider says | Meaning | What the worker does |
 | --- | --- | --- |
-| Accept | Validate, render the template (unknown template or missing data → `422`, nothing stored), insert as `queued`, wake the worker. | `src/app.ts`, `src/templates.ts` |
-| Claim | The worker takes up to `concurrency − in flight` due rows with `FOR UPDATE SKIP LOCKED`, marks them `sending`, and stamps a **lease** (`locked_by`, `locked_until`). Claiming counts as an attempt. | `src/store.ts` `claim` |
-| Throttle | Each send waits for a token from a token-bucket **rate limiter** (`perSecond`, `burst`). | `src/rateLimiter.ts` |
-| Send | The provider is called with a timeout. | `src/worker.ts` `deliver` |
-| Settle | Success → `sent`. Refused or timed out → back to `queued` with **exponential backoff and full jitter**, or `failed` once `maxAttempts` is reached. Every write checks the worker still holds the lease. | `src/store.ts`, `src/backoff.ts` |
-| Protect | Consecutive failures open a **circuit breaker**: no claims during the cooldown, then a single trial send decides whether to close it again. | `src/circuitBreaker.ts` |
-| Report | `sent` / `failed` insert a row into `webhook_events` in the same transaction (a transactional outbox). The dispatcher POSTs it to Rails, retrying with backoff. | `src/webhooks.ts` |
-| Recover | A worker that dies mid-send leaves a row in `sending`; when its lease expires any worker may claim it again. | `src/store.ts` `claim` |
+| `202` | accepted | `sent`; wait for the receipt |
+| `503`, refused connection | **temporary** — nothing accepted | retry with exponential backoff and full jitter; `failed` after `maxAttempts`; counts toward the breaker |
+| `429` | **rate limited** — nothing accepted | every instance pauses for the time given; the try is refunded; does not count toward the breaker |
+| `422` and other 4xx | **permanent** — never will be accepted | `failed` at once, no retry |
+| timeout, dropped connection | **unknown** | `verifying`. Never retried blind. |
 
-Three rules hold across `src/store.ts`: time comes from Postgres (`now()`), not from the process;
-a worker can only finish a row it still holds the lease for; a final status and its webhook event
-are written together.
+### Unknown outcomes
 
-On `SIGTERM` the service stops accepting requests, lets sends that are already with the provider
-finish, hands back rows still waiting for a rate-limit token (refunding the attempt), flushes
-webhooks, and exits.
+A timeout does not say whether the e-mail went out, and the provider has no idempotency keys, so a
+blind retry risks a duplicate. Every send therefore carries the notification's id as `reference`,
+and an unknown send is resolved by searching for it:
+
+- **Found** → it was accepted: `sent` (or straight to `delivered` / `bounced`).
+- **Not found** → that only means "not sent" once the provider's search has had time to catch up.
+  The worker waits until `lookupSlaMs` after the attempt (5 s; the provider promises 2 s), asks
+  again, and only then retries or fails.
+
+A worker that dies mid-send leaves the same uncertainty. Its row is not handed out for sending
+again; when the lease expires it is claimed for verification and goes through the same steps.
+
+### Delivery confirmation
+
+`sent` becomes `delivered` or `bounced` when the provider's receipt arrives at
+`POST /provider/receipts` on any instance. Receipts are late, duplicated, out of order and
+sometimes missing, so:
+
+- they are matched by the provider's message id **or** by `reference` — a receipt that beats the
+  send's own `202` home, or follows a send we never heard back from, still lands;
+- applying one is idempotent, and nothing leaves a final status;
+- if none has arrived after `receiptTimeoutMs`, a worker asks `GET /v1/messages/:id`, backing off,
+  and after `receiptGiveUpMs` leaves the notification as `sent` with a note.
+
+### Running several instances
+
+`bin/dev` starts two. They share nothing but Postgres, and that is where everything they must agree
+on lives:
+
+| Shared thing | Why it cannot be per process | Where |
+| --- | --- | --- |
+| The queue | A notification must be sent by one instance only. | `store.claim`, `SKIP LOCKED` |
+| The rate limit | The provider's limit is for all of us together. A bucket per instance would send at double the rate. | `rate_limits` table, `src/rateLimiter.ts` |
+| The circuit breaker | One instance must not keep hammering a provider another has given up on, and a recovering provider should get one trial send, not one per instance. | `circuit_breakers` table, `src/circuitBreaker.ts` |
+
+The rate limiter is a token bucket computed in a single statement under the row lock, using the
+database clock; a `429` from the provider blocks the bucket for everyone. The breaker is closed /
+open / half-open; the half-open trial belongs to one named instance and can be taken over if that
+instance never reports back.
+
+### Rules that hold throughout `src/store.ts`
+
+1. Time comes from Postgres, never from the process.
+2. A worker settles only rows it still holds the lease for; if the lease moved on, its write matches
+   nothing.
+3. Facts from the provider (receipts, lookup results) are applied without a lease — they are true
+   whoever holds the row — and never overturn a final status.
+4. A status Rails cares about and its webhook event are written in one transaction (a transactional
+   outbox, delivered by `src/webhooks.ts`).
+
+On `SIGTERM` an instance stops accepting requests, lets sends that are with the provider finish,
+flushes webhooks, and exits. On `kill -9` its in-flight rows wait out their lease and are verified.
 
 ## API
 
-Every endpoint except `/health` needs `Authorization: Bearer $INTERNAL_API_TOKEN`.
+Every endpoint except `/health` and `/provider/receipts` needs
+`Authorization: Bearer $INTERNAL_API_TOKEN`.
 
 ### `POST /notifications`
 
@@ -60,8 +134,8 @@ Every endpoint except `/health` needs `Authorization: Bearer $INTERNAL_API_TOKEN
 }
 ```
 
-`reference` is optional and opaque: the notifier stores it and echoes it back in webhooks so the
-caller can find its own record.
+`reference` is optional and opaque: it is stored and echoed back in webhooks so the caller can find
+its own record.
 
 | Status | Meaning |
 | --- | --- |
@@ -75,81 +149,66 @@ Templates: `participant_joined`, `participant_left`, `comment_created`, `event_c
 ### `GET /notifications/:id`
 
 ```json
-{ "id": "…", "reference": "17", "template": "participant_joined", "status": "sent", "attempts": 2,
-  "last_error": null, "created_at": "…", "sent_at": "…", "failed_at": null }
+{ "id": "…", "reference": "17", "template": "participant_joined", "status": "delivered", "attempts": 2,
+  "last_error": null, "created_at": "…", "sent_at": "…", "delivered_at": "…", "bounced_at": null, "failed_at": null }
 ```
-
-`status` is `queued`, `sending`, `sent` or `failed`.
 
 ### `GET /stats`
 
-Queue counts, age of the oldest due notification, pending and abandoned webhooks, in-flight sends,
-breaker state and rate-limit tokens.
+Counts per status, age of the oldest due notification, pending and abandoned webhooks, this
+instance's in-flight work, and the shared breaker state and rate-limit tokens.
+
+### `POST /provider/receipts`
+
+For the provider, not for Rails. Authenticated by `X-Pickup-Signature` with
+`MAILROOM_RECEIPT_SECRET`. Answers `204` to anything it understood, including duplicates and
+messages that are not ours.
 
 ### Webhooks (notifier → Rails)
 
-`POST $WEBHOOK_URL` when a notification becomes `sent` or `failed`:
+`POST $WEBHOOK_URL` for each of `notification.sent`, `notification.delivered`,
+`notification.bounced` and `notification.failed`:
 
 ```json
 {
   "id": "<event uuid, stable across retries>",
-  "type": "notification.sent",
+  "type": "notification.delivered",
   "occurred_at": "2026-01-01T10:00:00.000Z",
-  "notification": { "id": "…", "reference": "17", "template": "…", "status": "sent", "attempts": 2, "last_error": null, "…": "…" }
+  "notification": { "id": "…", "reference": "17", "template": "…", "status": "delivered", "attempts": 1, "last_error": null, "…": "…" }
 }
 ```
 
-Signed like Stripe's: `X-Pickup-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256 of "<t>.<raw body>">`
-with `NOTIFIER_WEBHOOK_SECRET` (`src/signature.ts`; Rails verifies in `Notifier.valid_signature?`).
+Signed `X-Pickup-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256 of "<t>.<raw body>">` with
+`NOTIFIER_WEBHOOK_SECRET` (`src/signature.ts`; Rails verifies in `Notifier.valid_signature?`).
 
 - **At least once.** Any non-2xx answer, or none, is retried with backoff up to
   `WEBHOOK_MAX_ATTEMPTS`, then abandoned (the row stays in `webhook_events`).
-- **Unordered.** Events for different notifications, and retries, interleave freely.
-
-### Development helpers
-
-| Endpoint | |
-| --- | --- |
-| `GET /outbox` | E-mails that were really delivered, newest first. This is the "inbox" to check when you want to know what users received. |
-| `DELETE /outbox` | Empty it. |
-| `GET /chaos`, `PUT /chaos` | Read or change how the provider misbehaves, without a restart. |
-
-## The provider
-
-`src/provider.ts` is a stand-in for a third-party e-mail API. It behaves the way those do on a bad
-day, controlled by four numbers (env vars at boot, `PUT /chaos` at runtime):
-
-| Setting | Default | Effect |
-| --- | --- | --- |
-| `failureRate` | `0.15` | The send fails cleanly. Nothing is delivered. |
-| `ghostRate` | `0.05` | The e-mail **is delivered**, but the provider never answers, so the caller sees a timeout. |
-| `minLatencyMs`–`maxLatencyMs` | `30`–`400` | How long every call takes. |
-
-Its API is `send(email)` and nothing else: no idempotency keys, no way to ask "did message X go
-out?". Treat the provider's behaviour as a given — it is what the outside world looks like.
-Everything around it is fair game.
+- **Unordered.** `delivered` can arrive before `sent`. Rails only ever moves a notification forwards.
 
 ## Layout
 
 | File | |
 | --- | --- |
 | `migrations/*.sql` | Schema, applied in name order by `migrate()` in `src/db.ts`. |
-| `src/store.ts` | Every SQL statement: enqueue, claim, settle, the webhook outbox, stats. |
-| `src/worker.ts` | The delivery loop. |
-| `src/webhooks.ts` | The webhook dispatch loop. |
-| `src/rateLimiter.ts`, `src/circuitBreaker.ts`, `src/backoff.ts`, `src/signature.ts` | Small, pure, separately tested. |
+| `src/store.ts` | Every statement about notifications and the webhook outbox. |
+| `src/worker.ts` | The verify-and-send loop. |
+| `src/provider.ts` | The provider's interface, the HTTP client, and the classification of its failures. |
+| `src/rateLimiter.ts`, `src/circuitBreaker.ts` | The two pieces of state shared between instances. |
+| `src/webhooks.ts` | Delivers the outbox to Rails. |
+| `src/backoff.ts`, `src/signature.ts` | Small and pure. |
 | `src/app.ts` | Wires everything together (`buildNotifier`) and defines the HTTP routes. |
-| `test/helpers.ts` | One Postgres schema per test file; a notifier whose loops you step by hand (`worker.tick()`, `drain()`). |
+| `test/helpers.ts` | One Postgres schema per test file; a scriptable `FakeProvider`; a notifier whose loops you step by hand (`worker.tick()`, `drain()`), including two instances on one database. |
 
 ## Logs
 
 ```
 [13:40:12] INFO: queued "participant_joined" to maya@example.com
 [13:40:12] INFO: sent "participant_joined" to maya@example.com in 213ms (attempt 1)
-[13:40:12] INFO: webhook notification.sent delivered (attempt 1)
-[13:40:14] WARN: "comment_created" to leo@example.com: Provider answered 503 - nothing sent, retrying in 412ms
-[13:40:17] WARN: "event_cancelled" to sam@example.com: provider never answered after 1502ms - delivery UNKNOWN, retrying in 890ms
-[13:40:21] WARN: circuit breaker closed -> open: pausing sends for 10000ms
+[13:40:13] INFO: receipt: msg_4f… delivered
+[13:40:14] WARN: "comment_created" to leo@example.com: provider answered 503 - nothing sent, retrying in 412ms
+[13:40:17] WARN: "event_cancelled" to sam@example.com: provider timeout after 1502ms - delivery UNKNOWN, will ask the provider
+[13:40:22] INFO: "event_cancelled" to sam@example.com: the provider did accept it (attempt 1)
+[13:40:30] WARN: circuit breaker closed -> open: all instances pause sending for 10000ms
 ```
 
 `LOG_LEVEL=debug` adds the quiet ones, `LOG_FORMAT=json` prints every structured field as JSON, and
@@ -157,17 +216,18 @@ Everything around it is fair game.
 
 ## Known limitations
 
-These are real, and two of them are pinned down by tests named `KNOWN LIMITATION: …`.
-
 - **No de-duplication on the way in.** Posting the same notification twice queues it twice. The API
-  has no way to say "this is a retry of that earlier request".
-- **A timeout is retried like a refusal.** When the provider does not answer in time the worker
-  cannot know whether the e-mail went out, and it retries. If it did go out, the user gets it twice.
-  The same happens when a worker's lease expires mid-send and another worker takes over.
+  has no way to say "this is a retry of that earlier request". Pinned by the test
+  `KNOWN LIMITATION: the same request posted twice is queued twice`.
+- **"Exactly once" rests on the provider's promise.** If its search lags longer than `lookupSlaMs`,
+  a send that did go out is judged not sent and retried. A worker that is frozen (not dead) past its
+  lease and then resumes its send can also produce a duplicate; the send timeout is far shorter than
+  the lease to make that unlikely, not impossible.
 - **First come, first served.** There are no priorities and no deadlines: an urgent e-mail waits
   behind a backlog, and an e-mail that is no longer worth sending is sent anyway.
-- **The rate limiter and circuit breaker are per process.** Two notifier instances would each use the
-  provider's full allowance and each have their own idea of whether it is down.
-- **Webhooks can be abandoned.** After `WEBHOOK_MAX_ATTEMPTS` the caller is never told, unless it
+- **A crashed instance's sends wait out the lease** (30 s) before anyone looks at them.
+- **Webhooks to Rails can be abandoned.** After `WEBHOOK_MAX_ATTEMPTS` Rails is never told, unless it
   asks `GET /notifications/:id`.
-- **Nothing is ever cleaned up.** Sent notifications and delivered webhook events stay forever.
+- **Every send costs a few extra queries** for the shared limiter and breaker. Fine at 5 e-mails a
+  second; at 5,000 it would need rethinking.
+- **Nothing is ever cleaned up.** Settled notifications and delivered webhook events stay forever.

@@ -34,6 +34,6 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
 await notifier.app.listen({ port: config.port, host: "0.0.0.0" });
 notifier.start();
 notifier.app.log.info(
-  `delivering with concurrency ${config.worker.concurrency}, at most ${config.rateLimit.perSecond}/s, ` +
-    `webhooks to ${notifier.dispatcher.enabled ? config.webhook.url : "(disabled)"}`
+  `${config.instance}: delivering with concurrency ${config.worker.concurrency}, sharing ${config.rateLimit.perSecond}/s with every other instance, ` +
+    `provider at ${config.provider.url}, webhooks to ${notifier.dispatcher.enabled ? config.webhook.url : "(disabled)"}`
 );

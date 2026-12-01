@@ -10,7 +10,7 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[8.1].define(version: 2026_01_01_000006) do
+ActiveRecord::Schema[8.1].define(version: 2026_01_01_000007) do
   # These are extensions that must be enabled in order to support this database
   enable_extension "pg_catalog.plpgsql"
 
@@ -52,6 +52,8 @@ ActiveRecord::Schema[8.1].define(version: 2026_01_01_000006) do
     t.datetime "failed_at"
     t.datetime "created_at", null: false
     t.datetime "updated_at", null: false
+    t.datetime "delivered_at"
+    t.datetime "bounced_at"
     t.index ["notifier_id"], name: "index_notifications_on_notifier_id", unique: true
     t.index ["status", "created_at"], name: "index_notifications_on_status_and_created_at"
     t.index ["user_id"], name: "index_notifications_on_user_id"

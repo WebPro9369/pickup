@@ -7,6 +7,7 @@ accepted:
   notifier_id: 11111111-1111-4111-8111-111111111111
   accepted_at: <%= 1.minute.ago.to_fs(:db) %>
 
+# Taken by the e-mail provider, not yet confirmed delivered.
 sent:
   user: maya
   template: comment_created
@@ -15,3 +16,13 @@ sent:
   notifier_id: 22222222-2222-4222-8222-222222222222
   accepted_at: <%= 2.minutes.ago.to_fs(:db) %>
   sent_at: <%= 1.minute.ago.to_fs(:db) %>
+
+delivered:
+  user: leo
+  template: event_cancelled
+  data: { event_title: Rained-out run }
+  status: delivered
+  notifier_id: 33333333-3333-4333-8333-333333333333
+  accepted_at: <%= 3.minutes.ago.to_fs(:db) %>
+  sent_at: <%= 2.minutes.ago.to_fs(:db) %>
+  delivered_at: <%= 1.minute.ago.to_fs(:db) %>
