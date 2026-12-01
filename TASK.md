@@ -9,10 +9,18 @@ feature that is correct beats a bigger one that mostly works — cut scope when 
 us what you cut (see [If you run short of time](#if-you-run-short-of-time)).
 
 Start with [README.md](README.md): it explains the system and how to run it (`bin/dev`). Then read
-the two service READMEs. The Node services are small but not simple — a leased job queue with
-retries, a rate limiter and a circuit breaker in one; sequence numbers, replay and presence in the
-other — and this feature has to work *with* that machinery, not around it. Budget time to understand
-it before you change it.
+the service READMEs — all three. The Node services are small but not simple:
+
+- the **notifier** is a leased job queue running as two instances, with a rate limit and a circuit
+  breaker shared through Postgres, and a careful answer to "the provider did not reply — did the
+  e-mail go out?";
+- the **realtime gateway** numbers every message, replays what a reconnecting client missed, and
+  tracks who is present;
+- **mailroom** is a pretend third-party e-mail API. You don't change it, but you need to know what
+  it promises and what it doesn't, exactly as you would with a real vendor.
+
+This feature has to work *with* that machinery, not around it. Budget time to understand it before
+you change it.
 
 ## The problem
 
@@ -52,23 +60,29 @@ The UI can be as plain as the rest of the app. We are not assessing visual desig
 ## What this needs from the Node services
 
 The offer e-mail and the private prompt are different from anything the services carry today: they
-are **urgent**, they **expire**, and one of them is **private**. Neither service was built for
-that. We expect real changes in both.
+are **urgent**, they **stop being worth sending**, and one of them is **private**. Neither service
+was built for that. We expect real changes in both.
+
+Whatever you add to the notifier has to hold up the way the rest of it does: with **two instances**
+running, with either of them killed at any moment, and with a provider that fails, rate limits,
+bounces mail and sometimes says nothing at all.
 
 **Notifier**
 
-- **A retry is not a new request.** Rails retries `POST /notifications` when it gets no answer.
-  Today that queues the notification twice. Make the request safely repeatable, durably (it has to
-  survive a notifier restart), and decide what happens when the same key arrives with different
+- **A retry is not a new request.** Rails retries `POST /notifications` when it gets no answer, and
+  the retry may reach the other instance. Today that queues the notification twice. Make the
+  request safely repeatable, and decide what happens when the same key arrives with different
   content.
-- **An offer e-mail has a deadline.** If it has not been sent by the time the offer ends, it must
-  not be sent at all — and Rails must be told that it wasn't, the same way it is told about `sent`
-  and `failed`.
+- **An offer e-mail has a deadline.** If it has not been handed to the provider by the time the
+  offer ends, it must not be sent at all — and Rails must be told that it wasn't, the same way it is
+  told about `sent` and `failed`. Think about every place a notification can be waiting when its
+  deadline passes: queued behind others, backing off after a failure, held up by the rate limit or
+  the circuit breaker, or parked because nobody knows yet whether the last attempt went out.
 - **An offer e-mail is urgent.** The provider is rate limited. An offer must not sit behind a
   backlog of two hundred "new comment" e-mails, and the backlog must still drain.
-- **A timeout is ambiguous.** The provider sometimes delivers and never answers, and the worker
-  retries. Decide what that should mean for an offer e-mail, and make the pipeline able to express
-  your decision per notification rather than globally.
+- **An offer e-mail can be withdrawn.** If the user accepts or declines in the app before the
+  e-mail has gone out, sending it is worse than useless. Rails needs a way to call it back — and an
+  honest answer when it is already too late.
 
 **Realtime**
 
@@ -95,11 +109,13 @@ These matter more to us than feature completeness.
   in Rails or in Node — and either Node service being down for ten minutes.
 - **Outages don't reach the user.** Joining, leaving, accepting and declining keep working, and stay
   fast, when either Node service is slow or down.
-- **No e-mail storms.** One held spot should produce one e-mail. Tell us exactly what you guarantee
-  here, under which failures, and what you don't.
-- **The clock is fair — by your definition.** Rails now learns when an e-mail was actually sent. If
-  the offer e-mail could not be sent for ten of the fifteen minutes, what should happen? There is no
-  single right answer; pick one and defend it.
+- **No e-mail storms.** One held spot should produce one e-mail. The notifier already goes to some
+  length not to send twice; your changes, in Rails and in Node, must not undo that. Tell us exactly
+  what you guarantee end to end, under which failures, and what you don't.
+- **The clock is fair — by your definition.** Rails now learns when an e-mail was handed to the
+  provider, when it was delivered, and when it bounced. If the offer e-mail could not be sent for
+  ten of the fifteen minutes — or bounced — what should happen to the offer? There is no single
+  right answer; pick one and defend it.
 
 ## Ground rules
 
@@ -109,16 +125,16 @@ These matter more to us than feature completeness.
 - Work with the services' existing designs. Extending the queue, the lease protocol, the channel
   kinds or the wire protocol is expected; replacing them wholesale needs a very good reason in your
   write-up.
-- Treat the fake e-mail provider (`services/notifier/src/provider.ts`) as the outside world: its
-  API is `send(email)` and its behaviour is what it is. Build around it; don't make it more
-  reliable or give it new abilities.
+- **Don't change `services/mailroom`.** It is the outside world: its API and its behaviour are what
+  they are, including the lack of idempotency keys. Build around it. (Changing its settings through
+  `PUT /chaos` while you test is exactly what that endpoint is for.)
 - **No new infrastructure.** Postgres is what we have. Libraries are fine. If you think the right
   answer needs Redis, a message broker or something else, build what you can without it and make the
   case in your write-up.
 - **Tests.** Add them where they buy the most confidence, in Rails and in both Node services.
   `bin/test` must pass when you are done. We care about which behaviours you chose to pin down far
-  more than about coverage. Two existing Node tests are named `KNOWN LIMITATION: …`; if you remove a
-  limitation, change its test to say what is true now.
+  more than about coverage. One existing notifier test is named `KNOWN LIMITATION: …`; when you
+  remove that limitation, change the test to say what is true now.
 - Use the tools you normally use, AI assistants included. You own every line you submit, and we
   will ask you to explain and change it in the follow-up conversation.
 
@@ -137,7 +153,7 @@ Roughly in this order of importance:
    correct under concurrency.
 2. Notifier: the offer e-mail, with repeat-safe requests and a deadline.
 3. Realtime: the private channel, correct under replay, and the in-app prompt.
-4. Notifier: urgency (priorities) and your per-notification answer to ambiguous timeouts.
+4. Notifier: urgency (priorities) and withdrawal.
 5. Live updates of the waitlist for everyone, and UI polish.
 
 Stopping after 3 with a clear, specific note on how you would do 4 and 5 is a good submission.
@@ -147,10 +163,15 @@ Skipping 1 to get to 5 is not.
 
 You don't need extra tooling:
 
-- Stop and start individual processes — the four commands are at the bottom of [`bin/dev`](bin/dev).
-- Make the provider worse or better while everything runs with `PUT /chaos`, and check what users
-  actually received with `GET /outbox` (both described in the [README](README.md#watching-and-breaking-things)).
-- `GET /stats` on either Node service shows queue depth, breaker state, replays and drops.
+- Stop, start or `kill -9` individual processes — the six commands are at the bottom of
+  [`bin/dev`](bin/dev). Killing one notifier instance while the other keeps running is a
+  particularly good test.
+- Make the provider worse or better while everything runs with `PUT localhost:4010/chaos`, and check
+  what users actually received — and whether anyone received something twice — with
+  `GET localhost:4010/inbox`. Both are described in [services/mailroom/README.md](services/mailroom/README.md).
+  Mail to `anything@bounce.test` always bounces and to `anything@invalid.test` is always rejected.
+- `GET /stats` on the gateway, on each notifier instance and on mailroom shows queue depth, the
+  shared breaker and rate limit, replays, drops, and how often the provider had to rate limit you.
 - Rails jobs are rows in Postgres (`solid_queue_*`); so is the notifier's queue
   (`psql pickup_notifier_development`).
 
