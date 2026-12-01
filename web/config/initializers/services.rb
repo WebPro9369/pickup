@@ -9,6 +9,8 @@ Rails.application.configure do
   config.x.realtime.jwt_secret = ENV.fetch("REALTIME_JWT_SECRET", "dev-realtime-jwt-secret")
 
   config.x.notifier.url = ENV.fetch("NOTIFIER_URL", "http://localhost:4002")
+  # Verifies the signature on the notifier's delivery-status webhooks.
+  config.x.notifier.webhook_secret = ENV.fetch("NOTIFIER_WEBHOOK_SECRET", "dev-notifier-webhook-secret")
 
   # Bearer token for server-to-server calls, in both directions.
   config.x.internal_api_token = ENV.fetch("INTERNAL_API_TOKEN", "dev-internal-token")

@@ -9,12 +9,15 @@ export const config: Config = {
   internalToken: "test-internal-token",
   jwtSecret: "test-jwt-secret",
   heartbeatMs: 30_000,
+  tokenWarningMs: 60_000,
+  reconnectSpreadMs: 100,
+  limits: { maxSubscriptions: 20, maxConnectionsPerUser: 10, maxBufferedBytes: 1024 * 1024, framesPerSecond: 1000, frameBurst: 1000, maxViolations: 20 },
   logger: false,
 };
 
 /** Boots the gateway on a random port. Remember to `await server.close()`. */
-export async function startServer(overrides: Partial<Config> = {}) {
-  const app = buildApp({ ...config, ...overrides });
+export async function startServer(overrides: Partial<Omit<Config, "limits">> & { limits?: Partial<Config["limits"]> } = {}) {
+  const app = buildApp({ ...config, ...overrides, limits: { ...config.limits, ...overrides.limits } });
   await app.listen({ port: 0, host: "127.0.0.1" });
   const { port } = app.server.address() as AddressInfo;
 
@@ -83,9 +86,21 @@ export class TestClient {
     });
   }
 
-  async subscribe(channel: string): Promise<Frame> {
-    this.send({ type: "subscribe", channel });
+  /** Subscribes and returns the `subscribed` (or `error`) frame. Pass `resume` to say where a previous connection left off. */
+  async subscribe(channel: string, resume?: { epoch: unknown; last_seq: unknown }): Promise<Frame> {
+    this.send({ type: "subscribe", channel, ...resume });
     return this.next();
+  }
+
+  /** Resolves with the close code once the server (or anyone) closes the socket. */
+  closed(timeoutMs = 2000): Promise<number> {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("Socket was not closed in time")), timeoutMs);
+      this.socket.once("close", (code) => {
+        clearTimeout(timer);
+        resolve(code);
+      });
+    });
   }
 
   close(): Promise<void> {

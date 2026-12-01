@@ -21,6 +21,14 @@ class CommentsTest < ActionDispatch::IntegrationTest
     end
   end
 
+  test "the comments fragment lists the discussion without the layout" do
+    get event_comments_path(events(:basketball))
+
+    assert_response :success
+    assert_no_match(/<html/, response.body)
+    assert_select "li.comment", 1
+  end
+
   test "comments are escaped" do
     sign_in_as users(:leo)
     post event_comments_path(events(:basketball)), params: { comment: { body: "<script>alert(1)</script>" } }

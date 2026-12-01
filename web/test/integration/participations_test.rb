@@ -63,6 +63,7 @@ class ParticipationsTest < ActionDispatch::IntegrationTest
     end
 
     assert_requested notifier.with { |request| JSON.parse(request.body)["template"] == "participant_joined" }
+    assert Notification.order(:id).last.accepted?
     assert_requested realtime.with { |request| JSON.parse(request.body)["event"] == "roster.changed" }
   end
 end

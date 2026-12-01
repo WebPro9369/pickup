@@ -58,7 +58,7 @@ class Event < ApplicationRecord
     update!(cancelled_at: Time.current)
 
     participants.where.not(id: organizer_id).find_each do |participant|
-      DeliverNotificationJob.perform_later(participant.id, "event_cancelled", notification_data)
+      Notification.deliver_later(user_id: participant.id, template: "event_cancelled", data: notification_data)
     end
     RealtimePublishJob.perform_later(realtime_channel, "event.cancelled", { event_id: id })
   end

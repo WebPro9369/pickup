@@ -39,7 +39,8 @@ const OUTBOX_LIMIT = 500;
  */
 export class FakeEmailProvider implements EmailProvider {
   chaos: Chaos;
-  private readonly random: () => number;
+  /** Source of the dice rolls. Tests replace it to script the outcomes. */
+  random: () => number;
   private readonly delivered: SentEmail[] = [];
 
   constructor(chaos: Chaos, random: () => number = Math.random) {

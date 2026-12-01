@@ -1,15 +1,36 @@
-# Talks to the notifier (services/notifier), which renders and sends e-mails.
+# Talks to the notifier (services/notifier), which queues, renders and sends e-mails.
 module Notifier
+  SIGNATURE_HEADER = "X-Pickup-Signature"
+  SIGNATURE_TOLERANCE = 5.minutes
+
   module_function
 
-  # Asks the notifier to send `template` to `user`. Returns the notifier's
-  # response, e.g. { "id" => "...", "status" => "sent" }.
-  def deliver(user:, template:, data: {})
+  # Asks the notifier to send `template` to `user`. It answers as soon as the
+  # notification is queued: { "id" => "<uuid>", "status" => "queued" }.
+  # `reference` is echoed back in the status webhook so we can find our record.
+  def deliver(user:, template:, data: {}, reference: nil)
     client.post("/notifications", {
       to: { user_id: user.id, email: user.email, name: user.name },
       template: template,
-      data: data
-    })
+      data: data,
+      reference: reference
+    }.compact)
+  end
+
+  # Checks the signature the notifier puts on its webhooks:
+  #
+  #   X-Pickup-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256 of "<t>.<raw body>">
+  #
+  # The timestamp is part of what is signed, and must be recent, so a captured
+  # request can't be replayed later.
+  def valid_signature?(header, raw_body, now: Time.current)
+    parts = header.to_s.split(",").filter_map { |part| part.split("=", 2).then { |pair| pair if pair.size == 2 } }.to_h
+    timestamp = Integer(parts["t"], exception: false)
+    return false if timestamp.nil? || parts["v1"].blank?
+    return false if (now.to_i - timestamp).abs > SIGNATURE_TOLERANCE
+
+    expected = OpenSSL::HMAC.hexdigest("SHA256", webhook_secret, "#{timestamp}.#{raw_body}")
+    ActiveSupport::SecurityUtils.secure_compare(expected, parts["v1"])
   end
 
   def client
@@ -18,5 +39,9 @@ module Notifier
       token: Rails.configuration.x.internal_api_token,
       read_timeout: 2
     )
+  end
+
+  def webhook_secret
+    Rails.configuration.x.notifier.webhook_secret
   end
 end

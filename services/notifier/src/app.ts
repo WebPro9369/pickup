@@ -1,14 +1,21 @@
-import { randomUUID, timingSafeEqual } from "node:crypto";
+import { timingSafeEqual } from "node:crypto";
 import Fastify, { type FastifyInstance } from "fastify";
-import { RequestLogController } from "./logging.ts";
+import type pg from "pg";
+import { CircuitBreaker } from "./circuitBreaker.ts";
 import type { Config } from "./config.ts";
-import { FakeEmailProvider, ProviderError, type Chaos } from "./provider.ts";
+import { RequestLogController } from "./logging.ts";
+import { FakeEmailProvider, type Chaos } from "./provider.ts";
+import { RateLimiter } from "./rateLimiter.ts";
+import { NotificationStore, summarize, type Recipient } from "./store.ts";
 import { render, TemplateError, templateNames } from "./templates.ts";
+import { WebhookDispatcher } from "./webhooks.ts";
+import { DeliveryWorker } from "./worker.ts";
 
 interface NotificationBody {
-  to: { user_id: number; email: string; name?: string };
+  to: Recipient;
   template: string;
   data?: Record<string, unknown>;
+  reference?: string;
 }
 
 const notificationSchema = {
@@ -27,9 +34,12 @@ const notificationSchema = {
       },
       template: { type: "string", minLength: 1 },
       data: { type: "object" },
+      reference: { type: "string", minLength: 1, maxLength: 200 },
     },
   },
 };
+
+const idParams = { params: { type: "object", properties: { id: { type: "string", format: "uuid" } } } };
 
 const rate = { type: "number", minimum: 0, maximum: 1 };
 const latency = { type: "number", minimum: 0, maximum: 60_000 };
@@ -41,10 +51,51 @@ const chaosSchema = {
   },
 };
 
-export function buildApp(config: Config, provider: FakeEmailProvider = new FakeEmailProvider({ ...config.chaos })): FastifyInstance {
-  const app = Fastify({ logger: config.logger, logController: new RequestLogController() });
+/** Everything that makes up a running notifier. Tests drive the worker and dispatcher by hand. */
+export interface Notifier {
+  app: FastifyInstance;
+  store: NotificationStore;
+  provider: FakeEmailProvider;
+  worker: DeliveryWorker;
+  dispatcher: WebhookDispatcher;
+  limiter: RateLimiter;
+  breaker: CircuitBreaker;
+  /** Starts the background loops. Without this, nothing is delivered until `worker.tick()` is called. */
+  start(): void;
+  /** Stops the loops (letting in-flight sends finish) and closes the HTTP server. Does not close the pool. */
+  stop(): Promise<void>;
+}
 
-  app.get("/health", async () => ({ status: "ok", templates: templateNames() }));
+export interface NotifierOverrides {
+  provider?: FakeEmailProvider;
+  fetch?: typeof fetch;
+  random?: () => number;
+}
+
+export function buildNotifier(config: Config, pool: pg.Pool, overrides: NotifierOverrides = {}): Notifier {
+  const app = Fastify({ logger: config.logger, logController: new RequestLogController() });
+  const store = new NotificationStore(pool);
+  const provider = overrides.provider ?? new FakeEmailProvider({ ...config.chaos });
+  const limiter = new RateLimiter(config.rateLimit);
+  const breaker = new CircuitBreaker(config.breaker, undefined, (state, previous) => {
+    const explanation = {
+      open: `pausing sends for ${config.breaker.cooldownMs}ms`,
+      half_open: "letting one trial send through",
+      closed: "back to normal",
+    }[state];
+    app.log.warn({ state, previous }, `circuit breaker ${previous} -> ${state}: ${explanation}`);
+  });
+  const worker = new DeliveryWorker({ config: config.worker, store, provider, limiter, breaker, log: app.log, random: overrides.random });
+  const dispatcher = new WebhookDispatcher({ config: config.webhook, store, log: app.log, fetch: overrides.fetch, random: overrides.random });
+
+  app.get("/health", async (_request, reply) => {
+    try {
+      await store.ping();
+      return { status: "ok", templates: templateNames() };
+    } catch (error) {
+      return reply.code(503).send({ status: "unavailable", reason: (error as Error).message });
+    }
+  });
 
   // Everything below is for internal callers only.
   app.addHook("onRequest", async (request, reply) => {
@@ -58,58 +109,45 @@ export function buildApp(config: Config, provider: FakeEmailProvider = new FakeE
     }
   });
 
-  // Renders the template and hands the e-mail to the provider, waiting for its answer.
-  //   202 - the provider accepted the e-mail
-  //   422 - unknown template or missing template data
-  //   502 - the provider refused; nothing was sent
-  //   504 - the provider did not answer in time; the e-mail may or may not have been sent
+  // Accepts a notification for delivery. The answer says it was stored, not that it was sent:
+  // delivery happens in the background and the outcome is reported by webhook (and GET below).
+  //   202 - queued
+  //   422 - unknown template or missing template data; nothing was queued
   app.post<{ Body: NotificationBody }>("/notifications", { schema: notificationSchema }, async (request, reply) => {
-    const { to, template, data = {} } = request.body;
-    const id = `ntf_${randomUUID()}`;
-    const who = { id, template, to: to.email };
+    const { to, template, data = {}, reference } = request.body;
 
     let email;
     try {
-      email = { to: to.email, ...render(template, { recipient_name: to.name, ...data }) };
+      email = render(template, { recipient_name: to.name, ...data });
     } catch (error) {
       if (error instanceof TemplateError) {
-        app.log.warn({ ...who, reason: error.message }, `422 not rendered for ${to.email}: ${error.message}`);
+        app.log.warn({ template, to: to.email, reason: error.message }, `422 not queued for ${to.email}: ${error.message}`);
         return reply.code(422).send({ error: "invalid_template", message: error.message });
       }
       throw error;
     }
 
-    app.log.info(who, `sending "${template}" to ${to.email}`);
+    const notification = await store.enqueue({ reference, recipient: to, template, data, ...email });
+    worker.nudge();
+    app.log.info({ id: notification.id, template, to: to.email, reference }, `queued "${template}" to ${to.email}`);
 
-    const startedAt = performance.now();
-    const elapsed = () => Math.round(performance.now() - startedAt);
-    const timeout = AbortSignal.timeout(config.providerTimeoutMs);
-    try {
-      const sent = await provider.send(email, timeout);
-      app.log.info(
-        { ...who, ms: elapsed(), providerMessageId: sent.providerMessageId },
-        `202 "${template}" to ${to.email} sent in ${elapsed()}ms`
-      );
-      return reply.code(202).send({ id, status: "sent" });
-    } catch (error) {
-      if (timeout.aborted) {
-        // The caller cannot tell from this whether the e-mail went out. Neither can we.
-        app.log.warn(
-          { ...who, ms: elapsed() },
-          `504 "${template}" to ${to.email}: provider never answered after ${elapsed()}ms - delivery UNKNOWN`
-        );
-        return reply.code(504).send({ error: "provider_timeout" });
-      }
-      if (error instanceof ProviderError) {
-        app.log.warn(
-          { ...who, ms: elapsed(), reason: error.message },
-          `502 "${template}" to ${to.email}: provider refused after ${elapsed()}ms - nothing sent`
-        );
-        return reply.code(502).send({ error: "provider_unavailable" });
-      }
-      throw error;
-    }
+    return reply.code(202).send({ id: notification.id, status: notification.status });
   });
+
+  app.get<{ Params: { id: string } }>("/notifications/:id", { schema: idParams }, async (request, reply) => {
+    const notification = await store.find(request.params.id);
+    if (!notification) return reply.code(404).send({ error: "not_found" });
+
+    return summarize(notification);
+  });
+
+  // Queue depth and the state of the things that throttle it.
+  app.get("/stats", async () => ({
+    queue: await store.stats(),
+    worker: { id: worker.id, in_flight: worker.active, concurrency: config.worker.concurrency },
+    breaker: { state: breaker.state, retry_in_ms: Math.round(breaker.retryInMs()) },
+    rate_limit: { ...config.rateLimit, available: limiter.available() },
+  }));
 
   // --- Development helpers -------------------------------------------------
 
@@ -139,5 +177,24 @@ export function buildApp(config: Config, provider: FakeEmailProvider = new FakeE
     return provider.chaos;
   });
 
-  return app;
+  return {
+    app,
+    store,
+    provider,
+    worker,
+    dispatcher,
+    limiter,
+    breaker,
+    start() {
+      worker.start();
+      dispatcher.start();
+    },
+    async stop() {
+      // Order matters: stop taking requests, finish sends, then flush the webhooks those sends produced.
+      await app.close();
+      await worker.stop();
+      await dispatcher.tick().catch(() => {});
+      await dispatcher.stop();
+    },
+  };
 }

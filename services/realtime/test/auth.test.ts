@@ -2,14 +2,17 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import jwt from "jsonwebtoken";
 import { isInternalRequest, verifyUserToken } from "../src/auth.ts";
-import { canSubscribe } from "../src/channels.ts";
+import { resolveChannel } from "../src/channels.ts";
 
 const SECRET = "test-secret";
 
 test("accepts a valid token and exposes the user", () => {
   const token = jwt.sign({ sub: "42", name: "Maya" }, SECRET, { algorithm: "HS256", expiresIn: 60 });
 
-  assert.deepEqual(verifyUserToken(token, SECRET), { id: "42", name: "Maya" });
+  const verified = verifyUserToken(token, SECRET);
+
+  assert.deepEqual(verified?.user, { id: "42", name: "Maya" });
+  assert.ok(Math.abs(verified!.expiresAt - (Date.now() + 60_000)) < 2000, "expiry is reported in milliseconds");
 });
 
 test("rejects missing, forged, expired and subject-less tokens", () => {
@@ -34,11 +37,17 @@ test("internal requests need the exact bearer token", () => {
   assert.equal(isInternalRequest(undefined, "s3cret"), false);
 });
 
-test("only event channels can be subscribed to", () => {
-  const user = { id: "42" };
+test("channel names resolve to their kind, with the id captured", () => {
+  const event = resolveChannel("event:12");
 
-  assert.equal(canSubscribe(user, "event:12"), true);
-  assert.equal(canSubscribe(user, "event:abc"), false);
-  assert.equal(canSubscribe(user, "user:42"), false);
-  assert.equal(canSubscribe(user, ""), false);
+  assert.equal(event?.kind.name, "event");
+  assert.deepEqual(event?.params, ["12"]);
+  assert.equal(event?.kind.authorize({ id: "42" }, event.params), true, "event pages are public");
+  assert.equal(event?.kind.presence, true);
+});
+
+test("names that match no kind do not resolve", () => {
+  for (const name of ["event:abc", "event:12:extra", "user:42", "", "events:1"]) {
+    assert.equal(resolveChannel(name), null, name);
+  }
 });

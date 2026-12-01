@@ -3,7 +3,7 @@
 #   web       Rails app                 http://localhost:3000
 #   jobs      Solid Queue worker
 #   realtime  WebSocket gateway (Node)  http://localhost:4001
-#   notifier  E-mail service (Node)     http://localhost:4002
+#   notifier  E-mail queue (Node)       http://localhost:4002
 set -euo pipefail
 cd "$(dirname "$0")/.."
 

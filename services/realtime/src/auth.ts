@@ -6,8 +6,14 @@ export interface ConnectionUser {
   name?: string;
 }
 
+export interface VerifiedToken {
+  user: ConnectionUser;
+  /** When the token stops being valid, in milliseconds since the epoch. */
+  expiresAt: number;
+}
+
 /** Verifies a browser token issued by Rails. Returns null when it is missing, forged or expired. */
-export function verifyUserToken(token: string | null | undefined, secret: string): ConnectionUser | null {
+export function verifyUserToken(token: string | null | undefined, secret: string): VerifiedToken | null {
   if (!token) return null;
 
   try {
@@ -15,7 +21,10 @@ export function verifyUserToken(token: string | null | undefined, secret: string
     if (typeof payload === "string" || typeof payload.sub !== "string" || payload.sub === "") return null;
     if (typeof payload.exp !== "number") return null;
 
-    return { id: payload.sub, name: typeof payload.name === "string" ? payload.name : undefined };
+    return {
+      user: { id: payload.sub, name: typeof payload.name === "string" ? payload.name : undefined },
+      expiresAt: payload.exp * 1000,
+    };
   } catch {
     return null;
   }

@@ -17,13 +17,12 @@ class CommentTest < ActiveSupport::TestCase
 
   test "posting notifies every participant except the author" do
     events(:basketball).participations.create!(user: users(:sam))
-    clear_enqueued_jobs
+    Notification.delete_all
 
     events(:basketball).comments.create!(user: users(:leo), body: "Who has a pump?")
 
-    recipients = enqueued_jobs
-      .select { |job| job["job_class"] == "DeliverNotificationJob" }
-      .map { |job| job["arguments"].first }
-    assert_equal [ users(:maya).id, users(:sam).id ].sort, recipients.sort
+    assert_equal [ "comment_created" ], Notification.distinct.pluck(:template)
+    assert_equal [ users(:maya).id, users(:sam).id ].sort, Notification.pluck(:user_id).sort
+    assert_equal "Who has a pump?", Notification.last.data["excerpt"]
   end
 end

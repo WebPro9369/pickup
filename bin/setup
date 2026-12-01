@@ -20,7 +20,9 @@ echo "== Ruby gems =="
 echo "== npm packages =="
 npm install --no-fund --no-audit --loglevel=error
 
-echo "== Database =="
-(cd web && bin/rails db:prepare) || fail "Could not prepare the database. Is Postgres running? See 'Postgres' in README.md."
+echo "== Databases =="
+(cd web && bin/rails db:prepare) || fail "Could not prepare the Rails database. Is Postgres running? See 'Postgres' in README.md."
+# The notifier keeps its queue in its own database.
+npm run db:setup --silent -w @pickup/notifier || fail "Could not prepare the notifier database. See 'Postgres' in README.md."
 
 echo "✓ Ready. Start everything with bin/dev"
