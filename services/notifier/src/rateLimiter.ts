@@ -50,10 +50,12 @@ export class SharedRateLimiter {
                 CASE WHEN blocked_ms > 0 THEN 0 ELSE LEAST($4::int, FLOOR(GREATEST(available, 0))::int) END AS granted
            FROM bucket
        ), taken AS (
+         -- Only a grant changes the bucket. A refusal leaves the row as it is, which
+         -- keeps "tokens as of refilled_at" exact and never moves a block's end.
          UPDATE rate_limits r
             SET tokens = d.available - d.granted, refilled_at = clock_timestamp()
            FROM decision d
-          WHERE r.name = d.name
+          WHERE r.name = d.name AND d.granted > 0
        )
        SELECT granted, available, blocked_ms FROM decision`,
       [this.name, this.perSecond, this.burst, wanted]
@@ -79,12 +81,13 @@ export class SharedRateLimiter {
   async penalize(ms: number): Promise<void> {
     await this.ensureBucket();
     await this.pool.query(
-      // Refilling starts when the block ends, not now: dating `refilled_at` in the
-      // future makes the usual formula yield nothing until then.
+      // The bucket is empty when the block ends, and refilling starts then, not now:
+      // dating `refilled_at` in the future makes the usual formula yield nothing until
+      // then. Several penalties overlap rather than add up - the latest end wins.
       `UPDATE rate_limits
           SET blocked_until = GREATEST(COALESCE(blocked_until, clock_timestamp()), clock_timestamp() + $2::interval),
               refilled_at   = GREATEST(COALESCE(blocked_until, clock_timestamp()), clock_timestamp() + $2::interval),
-              tokens = LEAST(tokens, 0)
+              tokens = 0
         WHERE name = $1`,
       [this.name, `${Math.max(Math.round(ms), 0)} milliseconds`]
     );

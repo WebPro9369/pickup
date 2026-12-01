@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { connect as connectSocket } from "node:net";
 import { after, before, test } from "node:test";
 import { WebSocket } from "ws";
 import { config, publish, startServer, TestClient, tokenFor } from "./helpers.ts";
@@ -139,6 +140,35 @@ test("malformed and unknown frames get an error, not a disconnect", async () => 
   assert.deepEqual(await client.next(), { type: "pong" });
 
   await client.close();
+});
+
+test("JSON that is not an object is refused as a frame, and the gateway carries on", async () => {
+  const client = await connect();
+
+  for (const notAFrame of ["null", "7", "\"subscribe\"", "[]", "true"]) {
+    client.send(notAFrame);
+    assert.equal((await client.next()).code, "bad_frame", notAFrame);
+  }
+
+  client.send({ type: "ping" });
+  assert.deepEqual(await client.next(), { type: "pong" }, "the connection, and the process, survived");
+  await client.close();
+});
+
+test("an upgrade request with an unparseable target is refused, and the gateway carries on", async () => {
+  const { port } = new URL(server.httpUrl);
+
+  const answer = await new Promise<string>((resolve, reject) => {
+    const socket = connectSocket(Number(port), "127.0.0.1", () => {
+      socket.write("GET // HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n");
+    });
+    socket.once("data", (data) => resolve(data.toString()));
+    socket.once("error", reject);
+    socket.once("close", () => resolve(""));
+  });
+
+  assert.match(answer, /^HTTP\/1\.1 400 /);
+  assert.equal((await fetch(`${server.httpUrl}/health`)).status, 200, "still serving");
 });
 
 test("a connection is closed with 4401 when its token expires", async () => {

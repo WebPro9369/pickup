@@ -73,6 +73,30 @@ test("rate limiter: a penalty blocks every instance and empties the bucket", asy
   assert.ok(after.granted >= 1 && after.granted < 10, `starts from empty, not from a full bucket (got ${after.granted})`);
 });
 
+test("rate limiter: overlapping penalties do not add up, even with an acquire in between", async () => {
+  const [a, b] = [limiter({ perSecond: 100, burst: 10 }), limiter({ perSecond: 100, burst: 10 })];
+
+  await a.penalize(80);
+  assert.equal((await b.acquire(1)).granted, 0); // a refused acquire must not disturb the block
+  await b.penalize(80);
+
+  const blocked = await a.acquire(1);
+  assert.ok(blocked.retryInMs <= 80, `blocked for one penalty, not two (got ${blocked.retryInMs}ms)`);
+
+  await wait(100);
+  assert.ok((await a.acquire(10)).granted >= 1, "sending resumes when the block ends");
+});
+
+test("rate limiter: a refused acquire leaves the bucket exactly as it was", async () => {
+  const bucket = limiter({ perSecond: 0.001, burst: 2 });
+  await bucket.acquire(2);
+  const before = (await db.pool.query("SELECT tokens, refilled_at FROM rate_limits")).rows[0];
+
+  assert.equal((await bucket.acquire(1)).granted, 0);
+
+  assert.deepEqual((await db.pool.query("SELECT tokens, refilled_at FROM rate_limits")).rows[0], before);
+});
+
 // --- Circuit breaker ---------------------------------------------------------
 
 function breakers(options = { failureThreshold: 3, cooldownMs: 60, trialTimeoutMs: 5000 }) {

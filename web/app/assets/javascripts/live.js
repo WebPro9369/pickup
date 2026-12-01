@@ -86,8 +86,9 @@
         attempts = 0;
         setStatus(true);
         showPresence(frame.members ? frame.members.length : 0);
-        // First connection: the page is seconds old, but something may have changed since it rendered.
-        if (!position) refreshRoster();
+        // First connection: the page is seconds old, but a comment or a roster change may
+        // have slipped in between Rails rendering it and this subscription starting.
+        if (!position) refreshEverything();
         // Replayed messages (if any) follow and move the position forward one by one.
         position = { epoch: frame.epoch, seq: position && position.epoch === frame.epoch ? position.seq : frame.seq };
         break;

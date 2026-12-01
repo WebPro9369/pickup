@@ -178,7 +178,7 @@ Everything has a development default, so you don't need to set any of these.
 | `REALTIME_JWT_SECRET` | `dev-realtime-jwt-secret` | web, realtime |
 | `MAILROOM_URL`, `MAILROOM_API_KEY`, `MAILROOM_RECEIPT_SECRET` | `http://localhost:4010`, `dev-mailroom-key`, `dev-mailroom-receipt-secret` | notifier, mailroom |
 | `MAILROOM_RECEIPT_URLS` | both notifier instances' `/provider/receipts` | mailroom |
+| `LOG` (`off` to silence), `LOG_LEVEL`, `LOG_FORMAT` (`json`) | on, `info`, pretty | realtime, notifier, mailroom |
 
 The notifier's worker, rate-limit, breaker and webhook settings, the gateway's limits and the
 provider's behaviour are listed with their defaults in each service's `src/config.ts`.
-| `LOG` (`off` to silence), `LOG_LEVEL`, `LOG_FORMAT` (`json`) | on, `info`, pretty | realtime, notifier |

@@ -110,13 +110,19 @@ export class DeliveryWorker {
       return verifications.length;
     }
 
-    const grant = await limiter.acquire(permit.permits);
-    if (grant.granted < permit.permits) this.retryInMs = grant.retryInMs;
+    let batch: Notification[] = [];
+    try {
+      const grant = await limiter.acquire(permit.permits);
+      if (grant.granted < permit.permits) this.retryInMs = grant.retryInMs;
 
-    const batch = await store.claim(this.id, grant.granted, config.leaseMs);
-    // Another instance may have claimed the rows we were counting on.
-    if (batch.length < grant.granted) await limiter.refund(grant.granted - batch.length);
-    if (permit.trial && batch.length === 0) await breaker.abandonTrial(this.id);
+      batch = await store.claim(this.id, grant.granted, config.leaseMs);
+      // Another instance may have claimed the rows we were counting on.
+      if (batch.length < grant.granted) await limiter.refund(grant.granted - batch.length);
+    } finally {
+      // We hold the breaker's only trial. If nothing is going out after all - no tokens,
+      // no rows, or one of the calls above threw - give it back, or nobody sends until it times out.
+      if (permit.trial && batch.length === 0) await breaker.abandonTrial(this.id).catch(() => {});
+    }
 
     for (const notification of batch) this.track(notification.id, this.deliver(notification));
     return verifications.length + batch.length;
@@ -209,6 +215,8 @@ export class DeliveryWorker {
         // Not this e-mail's fault, and not a sign the provider is unhealthy: slow everyone down instead.
         const waitMs = failure.retryAfterMs ?? 1000;
         await limiter.penalize(waitMs);
+        // If this was the breaker's trial send, it proved nothing either way: hand the trial back.
+        await breaker.abandonTrial(this.id);
         await store.retryLater(id, this.id, failure.message, waitMs, { refundAttempt: true });
         log.warn({ ...fields, retryInMs: waitMs }, `${what}: ${failure.message} - all sending paused for ${waitMs}ms`);
         return;

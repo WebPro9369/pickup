@@ -53,15 +53,17 @@ class Notification < ApplicationRecord
   end
 
   # Applies a status webhook: "sent", "delivered", "bounced" or "failed".
-  def record_outcome!(status:, at:, error: nil)
+  # `at` is when that step happened. `sent_at` is when the provider took the
+  # e-mail, if the webhook says; it matters when "delivered" overtakes "sent".
+  def record_outcome!(status:, at:, error: nil, sent_at: nil)
     with_lock do
       next if final? || !PROGRESS.key?(status) || PROGRESS[status] <= PROGRESS[self.status]
 
       case status
       when "sent" then update!(status: "sent", sent_at: at, last_error: nil)
       # Being delivered implies having been sent, even if we never heard so.
-      when "delivered" then update!(status: "delivered", delivered_at: at, sent_at: sent_at || at, last_error: nil)
-      when "bounced" then update!(status: "bounced", bounced_at: at, sent_at: sent_at || at, last_error: error)
+      when "delivered" then update!(status: "delivered", delivered_at: at, sent_at: self.sent_at || sent_at || at, last_error: nil)
+      when "bounced" then update!(status: "bounced", bounced_at: at, sent_at: self.sent_at || sent_at || at, last_error: error)
       when "failed" then update!(status: "failed", failed_at: at, last_error: error)
       end
     end

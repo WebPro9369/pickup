@@ -120,6 +120,17 @@ test("an expired sending lease is not re-sent: it goes to verification", async (
   assert.ok(verification!.attempt_age_ms >= 0);
 });
 
+test("a row taken over for verification stays reachable if the verifier dies too", async () => {
+  const notification = await claimed("worker-dead", 0);
+
+  const [first] = await store.claimForVerification("verifier-that-also-dies", 10, 0);
+  assert.equal(first?.id, notification.id);
+  assert.ok((await store.find(notification.id))?.verify_at instanceof Date, "the takeover gave it a verify_at");
+
+  const [second] = await store.claimForVerification("verifier-b", 10, 5000);
+  assert.deepEqual([second?.id, second?.status, second?.locked_by], [notification.id, "verifying", "verifier-b"]);
+});
+
 test("markUnknown parks a send until its verification is due", async () => {
   const notification = await claimed();
 
@@ -176,6 +187,22 @@ test("applyOutcome settles a sent notification by the provider's message id", as
   const stored = (await store.find(notification.id))!;
   assert.deepEqual([stored.status, stored.delivered_at, stored.verify_at], ["delivered", at, null]);
   assert.deepEqual(await eventTypes(), ["notification.sent", "notification.delivered"]);
+});
+
+test("events say when the thing happened, not when it was recorded", async () => {
+  const notification = await claimed();
+  await store.markSent(notification.id, "worker-a", "msg_1", 10_000);
+  const deliveredAt = new Date("2026-01-01T10:00:00Z");
+
+  await store.applyOutcome({ status: "delivered", providerMessageId: "msg_1", occurredAt: deliveredAt });
+
+  const { rows } = await db.pool.query("SELECT type, payload FROM webhook_events ORDER BY created_at");
+  const sentAt = (await store.find(notification.id))!.sent_at!.toISOString();
+  assert.deepEqual(rows.map((row) => [row.type, row.payload.occurred_at]), [
+    ["notification.sent", sentAt],
+    ["notification.delivered", "2026-01-01T10:00:00.000Z"],
+  ]);
+  assert.equal(rows[1].payload.notification.sent_at, sentAt, "and the delivered event still carries the send time");
 });
 
 test("applyOutcome records a bounce with its reason", async () => {

@@ -9,7 +9,7 @@ const SAFE_IDENTIFIER = /^[a-z_][a-z0-9_]*$/;
 export function createPool(config: DatabaseConfig): pg.Pool {
   if (config.schema && !SAFE_IDENTIFIER.test(config.schema)) throw new Error(`Unsafe schema name: ${config.schema}`);
 
-  return new pg.Pool({
+  const pool = new pg.Pool({
     host: config.host,
     port: config.port,
     user: config.user,
@@ -19,6 +19,15 @@ export function createPool(config: DatabaseConfig): pg.Pool {
     // Every connection in the pool works inside the configured schema.
     options: config.schema ? `-c search_path=${config.schema}` : undefined,
   });
+
+  // The pool emits "error" when a connection it is holding idle dies (Postgres
+  // restarted, a network blip). With no listener that is an uncaught exception.
+  // The pool has already discarded the connection; the next query opens a new one.
+  pool.on("error", (error) => {
+    console.error(`notifier: lost an idle database connection (${error.message}); it will be replaced`);
+  });
+
+  return pool;
 }
 
 /** Runs `work` in a transaction on one connection; rolls back if it throws. */

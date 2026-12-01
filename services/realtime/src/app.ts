@@ -71,14 +71,21 @@ export function buildApp(config: Config, hub: Hub = new Hub()): FastifyInstance 
 
   // Browsers connect to ws://host/ws?token=<token issued by Rails>.
   app.server.on("upgrade", (request, socket, head) => {
-    const url = new URL(request.url ?? "/", "http://localhost");
-    const verified = url.pathname === "/ws" ? verifyUserToken(url.searchParams.get("token"), config.jwtSecret) : null;
-
     const refuse = (status: string, why: string) => {
-      app.log.warn({ path: url.pathname }, `ws upgrade refused: ${why}`);
+      app.log.warn({ url: request.url }, `ws upgrade refused: ${why}`);
       socket.write(`HTTP/1.1 ${status}\r\nConnection: close\r\n\r\n`);
       socket.destroy();
     };
+
+    // This runs before any authentication, on whatever a stranger sent. Nothing
+    // here may throw: an exception in an event listener takes the process down.
+    let url: URL;
+    try {
+      url = new URL(request.url ?? "/", "http://localhost");
+    } catch {
+      return refuse("400 Bad Request", "unparseable request target");
+    }
+    const verified = url.pathname === "/ws" ? verifyUserToken(url.searchParams.get("token"), config.jwtSecret) : null;
 
     if (!verified) return refuse("401 Unauthorized", "bad, missing or expired token");
     if ((connectionsByUser.get(verified.user.id) ?? 0) >= config.limits.maxConnectionsPerUser) {
@@ -136,32 +143,49 @@ export function buildApp(config: Config, hub: Hub = new Hub()): FastifyInstance 
 
       let frame: ClientFrame;
       try {
-        frame = JSON.parse(raw.toString()) as ClientFrame;
+        const parsed: unknown = JSON.parse(raw.toString());
+        // `null`, `7` and `"hi"` are valid JSON too. Only an object can be a frame.
+        if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) throw new SyntaxError("not an object");
+        frame = parsed as ClientFrame;
       } catch {
-        app.log.warn(who, `ws frame from ${name} ignored: not JSON`);
-        return void connection.send({ type: "error", code: "bad_frame", message: "Frames must be JSON." });
+        app.log.warn(who, `ws frame from ${name} ignored: not a JSON object`);
+        return void connection.send({ type: "error", code: "bad_frame", message: "Frames must be JSON objects." });
       }
 
-      switch (frame.type) {
-        case "subscribe":
-          return subscribe(connection, frame);
-        case "unsubscribe": {
-          const channel = typeof frame.channel === "string" ? frame.channel : "";
-          hub.unsubscribe(connection, channel);
-          connection.subscriptions.delete(channel);
-          app.log.info({ ...who, channel }, `ws unsubscribed: ${name} -> ${channel}`);
-          return void connection.send({ type: "unsubscribed", channel });
-        }
-        case "auth":
-          return reauthenticate(connection, frame);
-        case "ping":
-          app.log.debug(who, `ws ping from ${name}`);
-          return void connection.send({ type: "pong" });
-        default:
-          app.log.warn({ ...who, type: frame.type }, `ws frame from ${name} ignored: unknown type`);
-          return void connection.send({ type: "error", code: "unknown_type", message: "Unknown frame type." });
+      try {
+        handleFrame(connection, frame);
+      } catch (error) {
+        // A bug in frame handling must cost one client an error, not everyone their connection.
+        app.log.error({ ...who, err: error }, `ws frame from ${name} failed: ${(error as Error).message}`);
+        connection.send({ type: "error", code: "internal_error", message: "That frame could not be handled." });
       }
     });
+  }
+
+  function handleFrame(connection: Connection, frame: ClientFrame): void {
+    const { user } = connection;
+    const who = { userId: user.id, user: user.name };
+    const name = connection.label;
+
+    switch (frame.type) {
+      case "subscribe":
+        return subscribe(connection, frame);
+      case "unsubscribe": {
+        const channel = typeof frame.channel === "string" ? frame.channel : "";
+        hub.unsubscribe(connection, channel);
+        connection.subscriptions.delete(channel);
+        app.log.info({ ...who, channel }, `ws unsubscribed: ${name} -> ${channel}`);
+        return void connection.send({ type: "unsubscribed", channel });
+      }
+      case "auth":
+        return reauthenticate(connection, frame);
+      case "ping":
+        app.log.debug(who, `ws ping from ${name}`);
+        return void connection.send({ type: "pong" });
+      default:
+        app.log.warn({ ...who, type: frame.type }, `ws frame from ${name} ignored: unknown type`);
+        return void connection.send({ type: "error", code: "unknown_type", message: "Unknown frame type." });
+    }
   }
 
   function subscribe(connection: Connection, frame: ClientFrame): void {

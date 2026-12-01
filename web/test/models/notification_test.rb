@@ -68,6 +68,23 @@ class NotificationTest < ActiveSupport::TestCase
     end
   end
 
+  test "delivered overtaking sent takes the send time from the webhook when it has one" do
+    notification = notifications(:accepted)
+
+    notification.record_outcome!(status: "delivered", at: AT, sent_at: AT - 3.seconds)
+
+    assert_equal [ "delivered", AT, AT - 3.seconds ], notification.reload.values_at(:status, :delivered_at, :sent_at)
+  end
+
+  test "a send time we already recorded is not replaced" do
+    notification = notifications(:sent)
+    recorded = notification.sent_at
+
+    notification.record_outcome!(status: "delivered", at: AT, sent_at: AT - 3.seconds)
+
+    assert_equal recorded, notification.reload.sent_at
+  end
+
   test "the same webhook twice changes nothing the second time" do
     notification = notifications(:accepted)
     notification.record_outcome!(status: "sent", at: AT)

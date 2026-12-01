@@ -19,6 +19,7 @@ module Internal
       notification&.record_outcome!(
         status: details["status"],
         at: Time.zone.parse(event["occurred_at"].to_s) || Time.current,
+        sent_at: Time.zone.parse(details["sent_at"].to_s),
         error: details["last_error"]
       )
 

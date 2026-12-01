@@ -30,8 +30,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The oldest line we claim to support, and the one the app is developed on.
-        ruby: ["3.4", "4.0"]
+        # The oldest version we claim to support (see web/Gemfile), the current
+        # stable line before it, and the one the app is developed on.
+        ruby: ["3.3", "3.4", "4.0"]
     services:
       postgres:
         image: postgres:16

@@ -262,6 +262,9 @@ export class NotificationStore {
       `WITH claimed AS (
        UPDATE notifications
           SET status = CASE WHEN status = 'sending' THEN 'verifying' ELSE status END,
+              -- A row taken over from a dead sender has no verify_at yet. Give it one, so that
+              -- if this verifier dies too, the row is still due once the new lease runs out.
+              verify_at = COALESCE(verify_at, now()),
               locked_by = $1,
               locked_until = now() + $2::interval,
               updated_at = now()
@@ -418,9 +421,20 @@ export class NotificationStore {
     await db.query("INSERT INTO webhook_events (notification_id, type, payload) VALUES ($1, $2, $3)", [
       notification.id,
       type,
-      { type, occurred_at: notification.updated_at.toISOString(), notification: summarize(notification) },
+      { type, occurred_at: happenedAt(type, notification).toISOString(), notification: summarize(notification) },
     ]);
   }
+}
+
+/** When the thing an event reports actually happened - not when we got round to writing it down. */
+function happenedAt(type: string, notification: Notification): Date {
+  const at = {
+    "notification.sent": notification.sent_at,
+    "notification.delivered": notification.delivered_at,
+    "notification.bounced": notification.bounced_at,
+    "notification.failed": notification.failed_at,
+  }[type];
+  return at ?? notification.updated_at;
 }
 
 /** What callers get to see of a notification: its status, not its contents. */

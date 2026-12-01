@@ -296,6 +296,26 @@ test("the breaker opens after repeated failures, for every instance, and one tri
   assert.equal(provider.messages.length, 2);
 });
 
+test("a trial send that is rate limited hands the trial back instead of stalling everyone", async () => {
+  const provider = new FakeProvider();
+  const settings = { worker: { concurrency: 1, maxAttempts: 10 }, breaker: { failureThreshold: 1, cooldownMs: 30, trialTimeoutMs: 60_000 } };
+  const a = testNotifier(db, { instance: "a", ...settings }, { provider });
+  const b = testNotifier(db, { instance: "b", ...settings }, { provider });
+  provider.script = ["refuse", { rateLimited: 20 }];
+  await a.store.enqueue(newNotification());
+
+  await drain(a); // the refusal opens the breaker
+  await wait(40);
+  await drain(a); // the trial goes out and comes back 429
+  assert.equal(provider.sends, 2);
+
+  // With a 60s trial timeout, only a trial that was handed back can be taken by the other instance.
+  await wait(30);
+  await drain(b);
+  assert.equal((await b.breaker.snapshot()).state, "closed");
+  assert.equal(provider.messages.length, 1);
+});
+
 // --- The loop --------------------------------------------------------------------
 
 test("the running loop picks up work when nudged and stops cleanly", async () => {
