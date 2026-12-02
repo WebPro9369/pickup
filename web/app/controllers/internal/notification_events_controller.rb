@@ -16,10 +16,13 @@ module Internal
       notification = Notification.find_by(id: details["reference"])
 
       # A reference we don't know (or none at all) isn't going to appear later.
+      # The event type says what happened ("notification.delivered"). The status inside
+      # is the notification's overall state at that moment, which is not the same thing.
       notification&.record_outcome!(
-        status: details["status"],
+        status: event["type"].to_s.delete_prefix("notification."),
         at: Time.zone.parse(event["occurred_at"].to_s) || Time.current,
         sent_at: Time.zone.parse(details["sent_at"].to_s),
+        via: details["delivered_via"],
         error: details["last_error"]
       )
 

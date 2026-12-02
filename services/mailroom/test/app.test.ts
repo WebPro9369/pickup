@@ -13,7 +13,7 @@ const RECEIPT_URLS = ["http://notifier-a.test/receipts", "http://notifier-b.test
 const config: Config = {
   port: 0,
   apiKey: API_KEY,
-  rateLimit: { perSecond: 1000, burst: 1000 },
+  rateLimits: { email: { perSecond: 1000, burst: 1000 }, push: { perSecond: 1000, burst: 1000 }, sms: { perSecond: 1000, burst: 1000 } },
   receiptUrls: RECEIPT_URLS,
   receiptSecret: "receipt-secret",
   chaos: {
@@ -45,7 +45,7 @@ function start(overrides: Partial<Config> = {}) {
     return new Response(null, { status: receiverStatuses.shift() ?? 204 });
   }) as typeof globalThis.fetch;
 
-  service = buildApp({ ...config, ...overrides, chaos: { ...config.chaos, ...overrides.chaos } }, { fetch });
+  service = buildApp({ ...config, ...overrides, rateLimits: { ...config.rateLimits, ...overrides.rateLimits }, chaos: { ...config.chaos, ...overrides.chaos } }, { fetch });
   return service;
 }
 
@@ -101,13 +101,24 @@ test("an accepted message can bounce, with a receipt saying so", async () => {
   await settle();
 
   const message = (await get(`/v1/messages/${id}`)).json();
-  assert.deepEqual([message.status, message.bounce_reason], ["bounced", "mailbox does not exist"]);
+  assert.deepEqual([message.status, message.bounce_reason, message.bounce_type], ["bounced", "mailbox does not exist", "hard"]);
   assert.equal((await get("/inbox")).json().count, 0);
   assert.equal(posted[0]!.receipt.type, "message.bounced");
+  assert.equal((posted[0]!.receipt.message as { bounce_type?: string }).bounce_type, "hard");
+});
+
+test("a bounce at random is soft: the message was unlucky, the address is fine", async () => {
+  start({ chaos: { ...config.chaos, bounceRate: 1 } });
+  const { id } = (await send()).json();
+
+  await settle();
+
+  const message = (await get(`/v1/messages/${id}`)).json();
+  assert.deepEqual([message.status, message.bounce_reason, message.bounce_type], ["bounced", "mailbox is full", "soft"]);
 });
 
 test("over the rate limit: 429 with how long to wait, and nothing accepted", async () => {
-  start({ rateLimit: { perSecond: 2, burst: 2 } });
+  start({ rateLimits: { ...config.rateLimits, email: { perSecond: 2, burst: 2 } } });
 
   assert.deepEqual([(await send()).statusCode, (await send()).statusCode], [202, 202]);
   const limited = await send();
@@ -117,6 +128,48 @@ test("over the rate limit: 429 with how long to wait, and nothing accepted", asy
   assert.ok(limited.json().retry_after_ms > 0 && limited.json().retry_after_ms <= 500);
   const stats = (await get("/stats")).json();
   assert.deepEqual([stats.accepted, stats.rate_limited], [2, 1]);
+  assert.deepEqual(stats.by_channel.email, { accepted: 2, rate_limited: 1 });
+
+  assert.equal((await send({ channel: "sms", to: "+15551230001", body: "hi" })).statusCode, 202, "each channel has its own allowance");
+});
+
+test("push and SMS are carried too, each with its own address format", async () => {
+  const push = await send({ channel: "push", to: "device-token-abc123", subject: "Game cancelled", body: "Sunday basketball is off.", reference: "d-1" });
+  const sms = await send({ channel: "sms", to: "+15551230001", body: "Sunday basketball is off.", reference: "d-2" });
+  assert.deepEqual([push.statusCode, sms.statusCode], [202, 202]);
+
+  await settle();
+
+  const all = (await get("/inbox")).json();
+  assert.deepEqual(all.messages.map((m: { channel: string }) => m.channel).sort(), ["push", "sms"]);
+  const onlySms = (await get("/inbox?channel=sms")).json();
+  assert.deepEqual(onlySms.messages.map((m: { to: string; subject: string }) => [m.to, m.subject]), [["+15551230001", ""]]);
+  assert.equal(posted.length, 2, "receipts for both");
+});
+
+test("an address that is malformed for its channel is rejected for good", async () => {
+  for (const bad of [
+    { channel: "sms", to: "maya@example.com", body: "hi" },
+    { channel: "sms", to: "5551230001", body: "hi" },
+    { channel: "push", to: "short", body: "hi" },
+    { channel: "email", to: "+15551230001", subject: "x", body: "hi" },
+  ]) {
+    const response = await send(bad);
+    assert.equal(response.statusCode, 422, JSON.stringify(bad));
+    assert.equal(response.json().error, "invalid_recipient");
+  }
+});
+
+test("each channel has addresses that always bounce or are always rejected", async () => {
+  assert.equal((await send({ channel: "push", to: "invalid-token-123", body: "hi" })).statusCode, 422);
+  assert.equal((await send({ channel: "sms", to: "+15551239999", body: "hi" })).statusCode, 422);
+
+  const push = (await send({ channel: "push", to: "bounce-token-123", body: "hi" })).json();
+  const sms = (await send({ channel: "sms", to: "+15551230000", body: "hi" })).json();
+  await settle();
+
+  assert.equal((await get(`/v1/messages/${push.id}`)).json().bounce_reason, "device token is no longer registered");
+  assert.equal((await get(`/v1/messages/${sms.id}`)).json().bounce_reason, "number is not in service");
 });
 
 test("search by reference finds every message sent with it", async () => {
@@ -206,7 +259,8 @@ test("receipts: can be duplicated (as separate receipts) or lost", async () => {
 
 test("requires the API key, validates input, and reports unknown ids", async () => {
   assert.equal((await send(email, {})).statusCode, 401);
-  assert.equal((await send({ to: "not-an-address", subject: "x", body: "y" })).statusCode, 400);
+  assert.equal((await send({ to: "maya@example.com", subject: "x" })).statusCode, 400);
+  assert.equal((await send({ channel: "fax", to: "maya@example.com", body: "y" })).statusCode, 400);
   assert.equal((await get("/v1/messages/msg_nope")).statusCode, 404);
   assert.equal((await get("/v1/messages")).statusCode, 400);
   assert.equal((await service.app.inject({ url: "/health" })).statusCode, 200);

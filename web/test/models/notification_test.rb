@@ -42,19 +42,30 @@ class NotificationTest < ActiveSupport::TestCase
     assert_equal [ "sent", AT ], notification.reload.values_at(:status, :sent_at)
     assert_not notification.final?
 
-    notification.record_outcome!(status: "delivered", at: AT + 2.seconds)
-    assert_equal [ "delivered", AT + 2.seconds, AT ], notification.reload.values_at(:status, :delivered_at, :sent_at)
+    notification.record_outcome!(status: "delivered", at: AT + 2.seconds, via: "push")
+    assert_equal [ "delivered", AT + 2.seconds, AT, "push" ], notification.reload.values_at(:status, :delivered_at, :sent_at, :delivered_via)
     assert notification.final?
   end
 
-  test "record_outcome! records a bounce and a failure with their reasons" do
-    bounced = notifications(:sent)
-    bounced.record_outcome!(status: "bounced", at: AT, error: "mailbox does not exist")
-    assert_equal [ "bounced", AT, "mailbox does not exist" ], bounced.reload.values_at(:status, :bounced_at, :last_error)
+  test "record_outcome! records a failure with what happened on each channel" do
+    failed = notifications(:sent)
 
-    failed = notifications(:accepted)
-    failed.record_outcome!(status: "failed", at: AT, error: "provider answered 503")
-    assert_equal [ "failed", AT, "provider answered 503" ], failed.reload.values_at(:status, :failed_at, :last_error)
+    failed.record_outcome!(status: "failed", at: AT, error: "email: mailbox does not exist; sms: no sms address")
+
+    assert_equal [ "failed", AT, "email: mailbox does not exist; sms: no sms address" ], failed.reload.values_at(:status, :failed_at, :last_error)
+    assert failed.final?
+  end
+
+  test "the plan depends on how much the notification matters" do
+    assert_equal({ channels: %w[email], fallback_after: nil }, notifications(:accepted).plan)
+    assert_equal({ channels: %w[email push sms], fallback_after: 2.minutes }, notifications(:delivered).plan)
+  end
+
+  test "notifications about the same event share a group" do
+    with_event = Notification.new(data: { "event_id" => 12 })
+
+    assert_equal "event:12", with_event.group
+    assert_nil notifications(:accepted).group
   end
 
   test "webhooks out of order: delivered before sent is delivered, and a late sent changes nothing" do
@@ -98,8 +109,8 @@ class NotificationTest < ActiveSupport::TestCase
     delivered = notifications(:delivered)
 
     assert_no_changes -> { delivered.reload.attributes } do
-      delivered.record_outcome!(status: "bounced", at: Time.current, error: "late and contradictory")
       delivered.record_outcome!(status: "failed", at: Time.current, error: "late and contradictory")
+      delivered.record_outcome!(status: "delivered", at: 1.hour.from_now, via: "sms")
       delivered.rejected!("nope")
     end
   end
@@ -107,6 +118,8 @@ class NotificationTest < ActiveSupport::TestCase
   test "an unknown outcome changes nothing" do
     assert_no_changes -> { notifications(:accepted).reload.attributes } do
       notifications(:accepted).record_outcome!(status: "exploded", at: Time.current)
+      # The notifier closes a notification it never got confirmation for; that is not news to us.
+      notifications(:accepted).record_outcome!(status: "unconfirmed", at: Time.current)
     end
   end
 end

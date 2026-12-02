@@ -3,8 +3,10 @@ import pg from "pg";
 import { buildNotifier, type Notifier, type NotifierOverrides } from "../src/app.ts";
 import { loadDatabaseConfig, type Config } from "../src/config.ts";
 import { createPool, ensureDatabase, migrate } from "../src/db.ts";
-import { ProviderError, type Email, type EmailProvider, type ProviderMessage } from "../src/provider.ts";
-import type { NewNotification } from "../src/store.ts";
+import type { Channel } from "../src/channels.ts";
+import { ProviderError, type OutboundMessage, type Provider, type ProviderMessage } from "../src/provider.ts";
+import { NotificationStore, type Delivery, type NewNotification, type NotificationDetails } from "../src/store.ts";
+import { compose } from "../src/templates.ts";
 
 export const INTERNAL_TOKEN = "test-internal-token";
 export const WEBHOOK_SECRET = "test-webhook-secret";
@@ -26,7 +28,13 @@ export function testConfig(overrides: DeepPartial<Config> = {}): Config {
     internalToken: INTERNAL_TOKEN,
     database: loadDatabaseConfig({ ...process.env, NODE_ENV: "test" }),
     worker: { concurrency: 4, pollMs: 20, leaseMs: 5000, maxAttempts: 3, backoffBaseMs: 0, backoffCapMs: 0, providerTimeoutMs: 50, lookupSlaMs: 0, receiptTimeoutMs: 60_000, receiptGiveUpMs: 300_000 },
-    rateLimit: { perSecond: 10_000, burst: 10_000 },
+    rateLimits: {
+      email: { perSecond: 10_000, burst: 10_000 },
+      push: { perSecond: 10_000, burst: 10_000 },
+      sms: { perSecond: 10_000, burst: 10_000 },
+    },
+    // Housekeeping only runs when a test asks for it.
+    maintenance: { retentionMs: 14 * 24 * 60 * 60 * 1000, intervalMs: 60 * 60 * 1000 },
     breaker: { failureThreshold: 1000, cooldownMs: 50, trialTimeoutMs: 5000 },
     webhook: { url: WEBHOOK_URL, secret: WEBHOOK_SECRET, timeoutMs: 100, maxAttempts: 3, pollMs: 20, backoffBaseMs: 0, backoffCapMs: 0 },
     provider: { url: "http://mailroom.test", apiKey: "test-key", receiptSecret: RECEIPT_SECRET, lookupTimeoutMs: 100 },
@@ -37,7 +45,12 @@ export function testConfig(overrides: DeepPartial<Config> = {}): Config {
     ...overrides,
     database: { ...base.database, ...overrides.database },
     worker: { ...base.worker, ...overrides.worker },
-    rateLimit: { ...base.rateLimit, ...overrides.rateLimit },
+    rateLimits: {
+      email: { ...base.rateLimits.email, ...overrides.rateLimits?.email },
+      push: { ...base.rateLimits.push, ...overrides.rateLimits?.push },
+      sms: { ...base.rateLimits.sms, ...overrides.rateLimits?.sms },
+    },
+    maintenance: { ...base.maintenance, ...overrides.maintenance },
     breaker: { ...base.breaker, ...overrides.breaker },
     webhook: { ...base.webhook, ...overrides.webhook },
     provider: { ...base.provider, ...overrides.provider },
@@ -69,7 +82,7 @@ export async function createTestDatabase(): Promise<TestDatabase> {
 
   return {
     pool,
-    reset: async () => void (await pool.query("TRUNCATE notifications, rate_limits, circuit_breakers CASCADE")),
+    reset: async () => void (await pool.query("TRUNCATE notifications, suppressions, maintenance_tasks, rate_limits, circuit_breakers CASCADE")),
     drop: async () => {
       await pool.end();
       await admin.query(`DROP SCHEMA ${schema} CASCADE`);
@@ -78,16 +91,27 @@ export async function createTestDatabase(): Promise<TestDatabase> {
   };
 }
 
+/** A person reachable on every channel. */
+export const maya = { user_id: 1, email: "maya@example.com", name: "Maya", phone: "+15551230001", push_token: "device-token-maya" };
+
 export function newNotification(overrides: Partial<NewNotification> = {}): NewNotification {
   return {
     reference: "42",
     recipient: { user_id: 1, email: "maya@example.com", name: "Maya" },
     template: "participant_joined",
     data: { participant_name: "Sam", event_title: "Sunday basketball" },
-    subject: "Sam joined Sunday basketball",
-    body: 'Sam is in for "Sunday basketball".',
     ...overrides,
   };
+}
+
+/** A store on the test database, composing content the way the real service does. */
+export const newStore = (db: TestDatabase) => new NotificationStore(db.pool, compose);
+
+/** The delivery a notification currently has on `channel`. Throws if there is none. */
+export function deliveryOn(notification: NotificationDetails | null, channel: Channel = "email"): Delivery {
+  const delivery = notification?.deliveries.find((candidate) => candidate.channel === channel);
+  if (!delivery) throw new Error(`No ${channel} delivery on notification ${notification?.id}`);
+  return delivery;
 }
 
 export const requestBody = {
@@ -111,43 +135,51 @@ export type SendOutcome =
   | { rateLimited: number };
 
 interface FakeMessage extends ProviderMessage {
+  channel: Channel;
   reference: string;
   to: string;
-  subject: string;
+  subject: string | null;
+  body: string;
 }
 
 /**
  * A scriptable stand-in for the e-mail provider: no network, no clock, no dice.
  * Messages stay `accepted` until a test calls `settle`.
  */
-export class FakeProvider implements EmailProvider {
+export class FakeProvider implements Provider {
   /** Outcomes for the next sends, in order. */
   script: SendOutcome[] = [];
   /** When false, `search` finds nothing - the provider's index has not caught up yet. */
   searchable = true;
   /** When true, lookups fail as if the provider were unreachable. */
   lookupsFail = false;
+  /** How long every send takes. Zero by default; raise it when a test needs sends to overlap. */
+  latencyMs = 0;
   readonly messages: FakeMessage[] = [];
   sends = 0;
   lookups = 0;
 
-  async send(email: Email): Promise<{ id: string }> {
+  async send(email: OutboundMessage): Promise<{ id: string }> {
     this.sends += 1;
     const outcome = this.script.shift() ?? "accept";
+    if (this.latencyMs > 0) await new Promise((resolve) => setTimeout(resolve, this.latencyMs));
 
     if (outcome === "refuse") throw new ProviderError("temporary", "provider answered 503");
-    if (outcome === "reject") throw new ProviderError("permanent", "provider rejected the message: invalid_recipient");
+    if (outcome === "reject") throw new ProviderError("permanent", "provider rejected the message: invalid_recipient", { badAddress: true });
     if (outcome === "lost") throw new ProviderError("unknown", "provider timeout");
-    if (typeof outcome === "object") throw new ProviderError("rate_limited", "provider says we are sending too fast", outcome.rateLimited);
+    if (typeof outcome === "object") throw new ProviderError("rate_limited", "provider says we are sending too fast", { retryAfterMs: outcome.rateLimited });
 
     const message: FakeMessage = {
       id: `msg_${this.messages.length + 1}`,
       status: "accepted",
       bounceReason: null,
+      hardBounce: false,
       settledAt: null,
+      channel: email.channel,
       reference: email.reference,
       to: email.to,
       subject: email.subject,
+      body: email.body,
     };
     this.messages.push(message);
     if (outcome === "ghost") throw new ProviderError("unknown", "provider timeout");
@@ -164,12 +196,13 @@ export class FakeProvider implements EmailProvider {
     return this.searchable ? this.messages.filter((message) => message.reference === reference) : [];
   }
 
-  /** Marks a message delivered or bounced, as the provider would some time after accepting it. */
-  settle(id: string, status: "delivered" | "bounced" = "delivered"): FakeMessage {
+  /** Marks a message delivered or bounced, as the provider would some time after accepting it. Bounces are hard unless `soft`. */
+  settle(id: string, status: "delivered" | "bounced" = "delivered", options: { soft?: boolean } = {}): FakeMessage {
     const message = this.messages.find((candidate) => candidate.id === id);
     if (!message) throw new Error(`No such message: ${id}`);
     message.status = status;
-    message.bounceReason = status === "bounced" ? "mailbox does not exist" : null;
+    message.bounceReason = status === "bounced" ? (options.soft ? "mailbox is full" : "mailbox does not exist") : null;
+    message.hardBounce = status === "bounced" && !options.soft;
     message.settledAt = "2026-01-01T10:00:00.000Z";
     return message;
   }
@@ -192,7 +225,7 @@ export function testNotifier(db: TestDatabase, config: DeepPartial<Config> = {},
   return { ...buildNotifier(testConfig(config), db.pool, { ...overrides, provider }), provider };
 }
 
-/** Runs the worker until nothing is due (to send or to verify) and nothing is in flight. Returns how many rows it picked up. */
+/** Runs the worker until nothing is due (to escalate, send or verify) and nothing is in flight. Returns how many things it picked up. */
 export async function drain(notifier: Notifier, maxRounds = 20): Promise<number> {
   let claimed = 0;
   for (let round = 0; round < maxRounds; round += 1) {

@@ -1,4 +1,5 @@
 import type { FastifyServerOptions } from "fastify";
+import type { Channel } from "./channels.ts";
 import { loggerOptions } from "./logging.ts";
 
 export interface DatabaseConfig {
@@ -46,6 +47,13 @@ export interface ProviderConfig {
   lookupTimeoutMs: number;
 }
 
+export interface MaintenanceConfig {
+  /** How long finished notifications and delivered webhook events are kept. Dead letters are kept three times as long. */
+  retentionMs: number;
+  /** How often the purge runs - on one instance at a time, whichever claims it. */
+  intervalMs: number;
+}
+
 export interface RateLimitConfig {
   /** Sends per second the provider lets us make, averaged - across every notifier instance. */
   perSecond: number;
@@ -82,8 +90,11 @@ export interface Config {
   internalToken: string;
   database: DatabaseConfig;
   worker: WorkerConfig;
-  rateLimit: RateLimitConfig;
+  /** One allowance per channel: the provider limits e-mail, push and SMS separately. */
+  rateLimits: Record<Channel, RateLimitConfig>;
+  /** Thresholds for the circuit breakers. Each channel has its own breaker; a broken SMS gateway says nothing about e-mail. */
   breaker: BreakerConfig;
+  maintenance: MaintenanceConfig;
   webhook: WebhookConfig;
   provider: ProviderConfig;
   logger: FastifyServerOptions["logger"];
@@ -123,16 +134,22 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       receiptTimeoutMs: number(env.RECEIPT_TIMEOUT_MS, 10_000),
       receiptGiveUpMs: number(env.RECEIPT_GIVE_UP_MS, 5 * 60_000),
     },
-    // A notch below what the provider allows (5/s, burst 10): our clock and its clock
-    // are not the same clock, and running right at the limit means tripping it now and then.
-    rateLimit: {
-      perSecond: number(env.PROVIDER_RATE_PER_SECOND, 4.5),
-      burst: number(env.PROVIDER_RATE_BURST, 8),
+    // Each a notch below what the provider allows (e-mail 5/s, push 25/s, SMS 2/s): our
+    // clock and its clock are not the same clock, and running right at the limit means
+    // tripping it now and then.
+    rateLimits: {
+      email: { perSecond: number(env.EMAIL_RATE_PER_SECOND, 4.5), burst: number(env.EMAIL_RATE_BURST, 8) },
+      push: { perSecond: number(env.PUSH_RATE_PER_SECOND, 22), burst: number(env.PUSH_RATE_BURST, 40) },
+      sms: { perSecond: number(env.SMS_RATE_PER_SECOND, 1.8), burst: number(env.SMS_RATE_BURST, 4) },
     },
     breaker: {
       failureThreshold: number(env.BREAKER_FAILURE_THRESHOLD, 5),
       cooldownMs: number(env.BREAKER_COOLDOWN_MS, 10_000),
       trialTimeoutMs: number(env.BREAKER_TRIAL_TIMEOUT_MS, 15_000),
+    },
+    maintenance: {
+      retentionMs: number(env.RETENTION_DAYS, 14) * 24 * 60 * 60 * 1000,
+      intervalMs: number(env.MAINTENANCE_INTERVAL_MS, 10 * 60_000),
     },
     webhook: {
       url: env.WEBHOOK_URL ?? "http://localhost:3000/internal/notification_events",

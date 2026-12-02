@@ -1,7 +1,7 @@
 # Hands one Notification to the notifier service.
 #
-# "Delivered" here means the notifier accepted it into its queue. Whether the
-# e-mail was actually sent arrives later, by webhook.
+# "Delivered" here means the notifier accepted it into its queue. Whether it
+# actually reached the user, and on which channel, arrives later by webhook.
 class DeliverNotificationJob < ApplicationJob
   queue_as :default
 
@@ -14,7 +14,7 @@ class DeliverNotificationJob < ApplicationJob
 
     response = Notifier.deliver(
       user: notification.user, template: notification.template, data: notification.data,
-      reference: notification.id.to_s
+      reference: notification.id.to_s, group: notification.group, **notification.plan
     )
     notification.accepted!(response.fetch("id"))
   rescue ServiceClient::Rejected => e

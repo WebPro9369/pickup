@@ -1,13 +1,13 @@
 import type { FastifyServerOptions } from "fastify";
 import { loggerOptions } from "./logging.ts";
-import type { Chaos } from "./mailroom.ts";
+import type { Channel, Chaos, RateLimit } from "./mailroom.ts";
 
 export interface Config {
   port: number;
   /** API key callers present as a bearer token. */
   apiKey: string;
-  /** Sends allowed per second across ALL callers, and how many may go back to back. */
-  rateLimit: { perSecond: number; burst: number };
+  /** Per channel: sends allowed per second across ALL callers, and how many may go back to back. */
+  rateLimits: Record<Channel, RateLimit>;
   /** Where delivery receipts are POSTed. Several URLs are used in turn. Empty disables receipts. */
   receiptUrls: string[];
   /** Secret for the X-Pickup-Signature header on receipts. */
@@ -22,7 +22,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   return {
     port: number(env.PORT, 4010),
     apiKey: env.MAILROOM_API_KEY ?? "dev-mailroom-key",
-    rateLimit: { perSecond: number(env.MAILROOM_RATE_PER_SECOND, 5), burst: number(env.MAILROOM_RATE_BURST, 10) },
+    // SMS is the expensive, tightly limited channel; push is cheap and fast.
+    rateLimits: {
+      email: { perSecond: number(env.MAILROOM_EMAIL_RATE_PER_SECOND, 5), burst: number(env.MAILROOM_EMAIL_RATE_BURST, 10) },
+      push: { perSecond: number(env.MAILROOM_PUSH_RATE_PER_SECOND, 25), burst: number(env.MAILROOM_PUSH_RATE_BURST, 50) },
+      sms: { perSecond: number(env.MAILROOM_SMS_RATE_PER_SECOND, 2), burst: number(env.MAILROOM_SMS_RATE_BURST, 5) },
+    },
     receiptUrls: (env.MAILROOM_RECEIPT_URLS ?? "http://localhost:4002/provider/receipts,http://localhost:4003/provider/receipts")
       .split(",")
       .map((url) => url.trim())

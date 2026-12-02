@@ -1,14 +1,15 @@
 import { timingSafeEqual } from "node:crypto";
 import Fastify, { type FastifyInstance } from "fastify";
 import type pg from "pg";
+import { CHANNELS, addressFor, isChannel, type Channel } from "./channels.ts";
 import { SharedCircuitBreaker } from "./circuitBreaker.ts";
 import type { Config } from "./config.ts";
 import { RequestLogController } from "./logging.ts";
-import { MailroomClient, type EmailProvider } from "./provider.ts";
+import { MailroomClient, type Provider } from "./provider.ts";
 import { SharedRateLimiter } from "./rateLimiter.ts";
 import { SIGNATURE_HEADER, verify } from "./signature.ts";
 import { NotificationStore, summarize, type Recipient } from "./store.ts";
-import { render, TemplateError, templateNames } from "./templates.ts";
+import { compose, render, TemplateError, templateNames } from "./templates.ts";
 import { WebhookDispatcher } from "./webhooks.ts";
 import { DeliveryWorker } from "./worker.ts";
 
@@ -17,6 +18,12 @@ interface NotificationBody {
   template: string;
   data?: Record<string, unknown>;
   reference?: string;
+  /** Channels to try, in order. Defaults to ["email"]. */
+  channels?: Channel[];
+  /** Start the next channel as well if nothing has been delivered after this long. */
+  fallback_after_ms?: number;
+  /** Deliveries of different groups take turns in the queue. */
+  group?: string;
 }
 
 const notificationSchema = {
@@ -26,17 +33,58 @@ const notificationSchema = {
     properties: {
       to: {
         type: "object",
-        required: ["user_id", "email"],
+        required: ["user_id"],
         properties: {
           user_id: { type: "integer" },
           email: { type: "string", pattern: "^[^@\\s]+@[^@\\s]+$" },
           name: { type: "string" },
+          phone: { type: "string", pattern: "^\\+[0-9]{7,15}$" },
+          push_token: { type: "string", minLength: 8, maxLength: 200 },
         },
       },
       template: { type: "string", minLength: 1 },
       data: { type: "object" },
       reference: { type: "string", minLength: 1, maxLength: 200 },
+      channels: { type: "array", items: { type: "string", enum: [...CHANNELS] }, minItems: 1, maxItems: CHANNELS.length, uniqueItems: true },
+      fallback_after_ms: { type: "integer", minimum: 0, maximum: 24 * 60 * 60 * 1000 },
+      group: { type: "string", minLength: 1, maxLength: 200 },
     },
+  },
+};
+
+const channelEnum = { type: "string", enum: [...CHANNELS] };
+const suppressionSchema = {
+  body: {
+    type: "object",
+    required: ["channel", "address"],
+    additionalProperties: false,
+    properties: { channel: channelEnum, address: { type: "string", minLength: 1, maxLength: 320 }, reason: { type: "string", maxLength: 500 } },
+  },
+};
+const suppressionQuery = {
+  querystring: {
+    type: "object",
+    properties: { channel: channelEnum, address: { type: "string", minLength: 1 }, limit: { type: "integer", minimum: 1, maximum: 500 } },
+  },
+};
+const deadLetterQuery = {
+  querystring: {
+    type: "object",
+    properties: {
+      limit: { type: "integer", minimum: 1, maximum: 200 },
+      template: { type: "string", minLength: 1 },
+      // Cursor: the `failed_at` and `id` of the last dead letter on the previous page.
+      before_failed_at: { type: "string", format: "date-time" },
+      before_id: { type: "string", format: "uuid" },
+    },
+    dependencies: { before_failed_at: ["before_id"], before_id: ["before_failed_at"] },
+  },
+};
+const replayManySchema = {
+  body: {
+    type: "object",
+    additionalProperties: false,
+    properties: { limit: { type: "integer", minimum: 1, maximum: 500 }, template: { type: "string", minLength: 1 } },
   },
 };
 
@@ -46,7 +94,7 @@ interface ReceiptBody {
   id: string;
   type: "message.delivered" | "message.bounced";
   occurred_at?: string;
-  message: { id: string; reference?: string | null; bounce_reason?: string | null };
+  message: { id: string; reference?: string | null; bounce_reason?: string | null; bounce_type?: "hard" | "soft" | null };
 }
 
 const receiptSchema = {
@@ -75,8 +123,8 @@ export interface Notifier {
   store: NotificationStore;
   worker: DeliveryWorker;
   dispatcher: WebhookDispatcher;
-  limiter: SharedRateLimiter;
-  breaker: SharedCircuitBreaker;
+  limiters: Record<Channel, SharedRateLimiter>;
+  breakers: Record<Channel, SharedCircuitBreaker>;
   /** Starts the background loops. Without this, nothing is delivered until `worker.tick()` is called. */
   start(): void;
   /** Stops the loops (letting in-flight sends finish) and closes the HTTP server. Does not close the pool. */
@@ -84,38 +132,43 @@ export interface Notifier {
 }
 
 export interface NotifierOverrides {
-  provider?: EmailProvider;
+  provider?: Provider;
   fetch?: typeof fetch;
   random?: () => number;
 }
 
-// Names of the rows in rate_limits / circuit_breakers that every instance shares.
-const PROVIDER = "email-provider";
+// Rows in rate_limits / circuit_breakers that every instance shares: one of each per channel.
+const sharedName = (channel: Channel) => `provider:${channel}`;
+const perChannel = <T>(make: (channel: Channel) => T) => Object.fromEntries(CHANNELS.map((channel) => [channel, make(channel)])) as Record<Channel, T>;
 
 // Endpoints that authenticate some other way than the internal bearer token.
 const OPEN_ROUTES = new Set(["/health", "/provider/receipts"]);
 
 export function buildNotifier(config: Config, pool: pg.Pool, overrides: NotifierOverrides = {}): Notifier {
   const app = Fastify({ logger: config.logger, logController: new RequestLogController() });
-  const store = new NotificationStore(pool);
+  const store = new NotificationStore(pool, compose);
   const provider = overrides.provider ?? new MailroomClient(config.provider);
-  const limiter = new SharedRateLimiter(pool, PROVIDER, config.rateLimit);
-  const breaker = new SharedCircuitBreaker(pool, PROVIDER, config.breaker, (state, previous) => {
-    const explanation = {
-      open: `all instances pause sending for ${config.breaker.cooldownMs}ms`,
-      half_open: "this instance sends one trial",
-      closed: "back to normal",
-    }[state];
-    app.log.warn({ state, previous }, `circuit breaker ${previous} -> ${state}: ${explanation}`);
-  });
+  const limiters = perChannel((channel) => new SharedRateLimiter(pool, sharedName(channel), config.rateLimits[channel]));
+  const breakers = perChannel(
+    (channel) =>
+      new SharedCircuitBreaker(pool, sharedName(channel), config.breaker, (state, previous) => {
+        const explanation = {
+          open: `all instances pause ${channel} sending for ${config.breaker.cooldownMs}ms`,
+          half_open: "this instance sends one trial",
+          closed: "back to normal",
+        }[state];
+        app.log.warn({ channel, state, previous }, `${channel} circuit breaker ${previous} -> ${state}: ${explanation}`);
+      })
+  );
   const dispatcher = new WebhookDispatcher({ config: config.webhook, store, log: app.log, fetch: overrides.fetch, random: overrides.random });
   const worker = new DeliveryWorker({
     id: config.instance,
     config: config.worker,
+    maintenance: config.maintenance,
     store,
     provider,
-    limiter,
-    breaker,
+    limiters,
+    breakers,
     log: app.log,
     onEvent: () => dispatcher.nudge(),
     random: overrides.random,
@@ -156,27 +209,38 @@ export function buildNotifier(config: Config, pool: pg.Pool, overrides: Notifier
 
   // Accepts a notification for delivery. The answer says it was stored, not that it was sent:
   // delivery happens in the background and each step is reported by webhook (and GET below).
-  //   202 - queued
-  //   422 - unknown template or missing template data; nothing was queued
+  //   202 - stored, and the first channel of its plan is queued
+  //   422 - unknown template or missing template data, or the recipient has no
+  //         address for any of the requested channels; nothing was stored
   app.post<{ Body: NotificationBody }>("/notifications", { schema: notificationSchema }, async (request, reply) => {
-    const { to, template, data = {}, reference } = request.body;
+    const { to, template, data = {}, reference, channels = ["email"], fallback_after_ms: fallbackAfterMs, group } = request.body;
 
-    let email;
     try {
-      email = render(template, { recipient_name: to.name, ...data });
+      render(template, { recipient_name: to.name, ...data });
     } catch (error) {
       if (error instanceof TemplateError) {
-        app.log.warn({ template, to: to.email, reason: error.message }, `422 not queued for ${to.email}: ${error.message}`);
+        app.log.warn({ template, userId: to.user_id, reason: error.message }, `422 not queued for user ${to.user_id}: ${error.message}`);
         return reply.code(422).send({ error: "invalid_template", message: error.message });
       }
       throw error;
     }
 
-    const notification = await store.enqueue({ reference, recipient: to, template, data, ...email });
-    worker.nudge();
-    app.log.info({ id: notification.id, template, to: to.email, reference }, `queued "${template}" to ${to.email}`);
+    if (!channels.some((channel) => addressFor(to, channel))) {
+      const message = `The recipient has no address for ${channels.join(", ")}`;
+      app.log.warn({ template, userId: to.user_id, channels }, `422 not queued for user ${to.user_id}: ${message}`);
+      return reply.code(422).send({ error: "unreachable_recipient", message });
+    }
 
-    return reply.code(202).send({ id: notification.id, status: notification.status });
+    const notification = await store.enqueue({ reference, recipient: to, template, data, channels, fallbackAfterMs, group });
+    worker.nudge();
+    // An address that is already suppressed can settle the whole plan on the spot.
+    if (notification.status !== "pending") dispatcher.nudge();
+    app.log.info(
+      { id: notification.id, template, userId: to.user_id, channels, group, reference },
+      `queued "${template}" for user ${to.user_id} via ${channels.join(" -> ")}`
+    );
+
+    return reply.code(202).send({ id: notification.id, status: notification.status, channels });
   });
 
   app.get<{ Params: { id: string } }>("/notifications/:id", { schema: idParams }, async (request, reply) => {
@@ -186,17 +250,93 @@ export function buildNotifier(config: Config, pool: pg.Pool, overrides: Notifier
     return summarize(notification);
   });
 
-  // Queue depth and the state of the things that throttle it. The breaker and
-  // rate limit are shared, so every instance reports the same values for them.
-  app.get("/stats", async () => ({
-    instance: config.instance,
-    queue: await store.stats(),
-    worker: { in_flight: worker.active, concurrency: config.worker.concurrency },
-    breaker: await breaker.snapshot(),
-    rate_limit: { ...config.rateLimit, available: await limiter.available() },
-  }));
+  // Queue depth and the state of the things that throttle it. The breakers and
+  // rate limits are shared, so every instance reports the same values for them.
+  app.get("/stats", async () => {
+    const throttles = await Promise.all(
+      CHANNELS.map(async (channel) => [
+        channel,
+        { breaker: await breakers[channel].snapshot(), rate_limit: { ...config.rateLimits[channel], available: await limiters[channel].available() } },
+      ])
+    );
+    return {
+      instance: config.instance,
+      queue: await store.stats(),
+      worker: { in_flight: worker.active, concurrency: config.worker.concurrency },
+      throttles: Object.fromEntries(throttles),
+    };
+  });
 
-  // --- For the e-mail provider -------------------------------------------------
+  // --- For operators ---------------------------------------------------------
+
+  // Addresses nothing is sent to any more: hard bounces and addresses the provider
+  // rejected are added automatically; this is how to see, add and lift them.
+  app.get<{ Querystring: { channel?: Channel; limit?: number } }>("/suppressions", { schema: suppressionQuery }, async (request) => {
+    const suppressions = await store.listSuppressions(request.query);
+    return { count: suppressions.length, suppressions };
+  });
+
+  app.put<{ Body: { channel: Channel; address: string; reason?: string } }>("/suppressions", { schema: suppressionSchema }, async (request, reply) => {
+    const { channel, address, reason = "added by an operator" } = request.body;
+    const added = await store.addSuppression(channel, address, reason);
+    app.log.warn({ channel, address }, added ? `suppressed ${channel} ${address}: ${reason}` : `${channel} ${address} was already suppressed`);
+    return reply.code(added ? 201 : 200).send({ channel, address, added });
+  });
+
+  // DELETE /suppressions?channel=email&address=maya@example.com
+  app.delete<{ Querystring: { channel?: Channel; address?: string } }>("/suppressions", { schema: suppressionQuery }, async (request, reply) => {
+    const { channel, address } = request.query;
+    if (!isChannel(channel) || !address) return reply.code(400).send({ error: "bad_request", message: "channel and address are required" });
+
+    if (!(await store.removeSuppression(channel, address))) return reply.code(404).send({ error: "not_found" });
+    app.log.warn({ channel, address }, `lifted the suppression on ${channel} ${address}`);
+    return reply.code(204).send();
+  });
+
+  // Dead letters: notifications no channel could deliver. Newest failure first;
+  // pass the last one's failed_at and id as before_failed_at / before_id for the next page.
+  app.get<{ Querystring: { limit?: number; template?: string; before_failed_at?: string; before_id?: string } }>(
+    "/dead-letters",
+    { schema: deadLetterQuery },
+    async (request) => {
+      const { limit = 50, template, before_failed_at: failedAt, before_id: id } = request.query;
+      const before = failedAt && id ? { failedAt: new Date(failedAt), id } : undefined;
+      const page = await store.listDeadLetters({ limit, template, before });
+      const last = page.at(-1);
+      return {
+        count: page.length,
+        dead_letters: page.map(summarize),
+        // Present when there may be more.
+        next: page.length === limit && last ? { before_failed_at: last.failed_at!.toISOString(), before_id: last.id } : null,
+      };
+    }
+  );
+
+  // Gives one dead letter another go: a fresh run of its whole plan.
+  app.post<{ Params: { id: string } }>("/dead-letters/:id/replay", { schema: idParams }, async (request, reply) => {
+    const replayed = await store.replay(request.params.id);
+    if (!replayed) return reply.code(409).send({ error: "not_a_dead_letter", message: "Only failed notifications can be replayed." });
+
+    worker.nudge();
+    dispatcher.nudge();
+    app.log.warn({ id: replayed.id, run: replayed.run }, `replaying dead letter ${replayed.id} (run ${replayed.run})`);
+    return reply.code(202).send(summarize(replayed));
+  });
+
+  // Replays many at once, oldest failure first - after an outage, say.
+  app.post<{ Body?: { limit?: number; template?: string } }>("/dead-letters/replay", { schema: replayManySchema }, async (request, reply) => {
+    const { limit = 100, template } = request.body ?? {};
+    const replayed = await store.replayMany({ limit, template });
+
+    if (replayed.length > 0) {
+      worker.nudge();
+      dispatcher.nudge();
+    }
+    app.log.warn({ count: replayed.length, template }, `replaying ${replayed.length} dead letter(s)${template ? ` of "${template}"` : ""}`);
+    return reply.code(202).send({ count: replayed.length, replayed });
+  });
+
+  // --- For the provider --------------------------------------------------------
 
   // Delivery receipts: "that message was delivered" / "it bounced". They arrive
   // late, out of order, sometimes twice and sometimes never, at whichever
@@ -216,6 +356,7 @@ export function buildNotifier(config: Config, pool: pg.Pool, overrides: Notifier
       reference: message.reference,
       occurredAt: occurredAt ? new Date(occurredAt) : undefined,
       reason: message.bounce_reason,
+      hard: message.bounce_type === "hard",
     });
 
     if (result === "applied") {
@@ -233,8 +374,8 @@ export function buildNotifier(config: Config, pool: pg.Pool, overrides: Notifier
     store,
     worker,
     dispatcher,
-    limiter,
-    breaker,
+    limiters,
+    breakers,
     start() {
       worker.start();
       dispatcher.start();

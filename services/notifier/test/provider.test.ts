@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { MailroomClient, ProviderError } from "../src/provider.ts";
 
-const email = { to: "maya@example.com", subject: "Hi", body: "Hello", reference: "ntf-1" };
+const email = { channel: "email" as const, to: "maya@example.com", subject: "Hi", body: "Hello", reference: "ntf-1" };
 
 interface Call {
   url: string;
@@ -43,6 +43,22 @@ test("send posts the e-mail with our reference and returns the provider's id", a
   assert.equal((calls[0]!.init.headers as Record<string, string>).Authorization, "Bearer key");
 });
 
+test("send carries the channel, and leaves the subject out of a text message", async () => {
+  const { provider, calls } = client(() => json(202, { id: "msg_2", status: "accepted" }));
+
+  await provider.send({ channel: "sms", to: "+15551230001", subject: null, body: "Pickup: game cancelled", reference: "d-2" });
+
+  assert.deepEqual(JSON.parse(String(calls[0]!.init.body)), { channel: "sms", to: "+15551230001", body: "Pickup: game cancelled", reference: "d-2" });
+});
+
+test("a rejection for a bad address is marked as such; other permanent failures are not", async () => {
+  const bad = await failure(client(() => json(422, { error: "invalid_recipient", message: "nope" })).provider.send(email));
+  const other = await failure(client(() => json(413, { error: "too_large" })).provider.send(email));
+
+  assert.deepEqual([bad.kind, bad.badAddress], ["permanent", true]);
+  assert.deepEqual([other.kind, other.badAddress], ["permanent", false]);
+});
+
 test("send classifies the provider's answers by what is safe to do next", async () => {
   const cases: Array<[Response, string, number?]> = [
     [json(503, { error: "temporarily_unavailable" }), "temporary"],
@@ -80,8 +96,11 @@ test("send: a timeout, a dropped connection or an unreadable acceptance is unkno
 });
 
 test("get returns the message, or null when the provider does not know it", async () => {
-  const known = client(() => json(200, { id: "msg_1", status: "bounced", bounce_reason: "mailbox does not exist", settled_at: "2026-01-01T10:00:00.000Z" }));
-  assert.deepEqual(await known.provider.get("msg_1"), { id: "msg_1", status: "bounced", bounceReason: "mailbox does not exist", settledAt: "2026-01-01T10:00:00.000Z" });
+  const known = client(() => json(200, { id: "msg_1", status: "bounced", bounce_reason: "mailbox does not exist", bounce_type: "hard", settled_at: "2026-01-01T10:00:00.000Z" }));
+  assert.deepEqual(await known.provider.get("msg_1"), { id: "msg_1", status: "bounced", bounceReason: "mailbox does not exist", hardBounce: true, settledAt: "2026-01-01T10:00:00.000Z" });
+
+  const soft = client(() => json(200, { id: "msg_2", status: "bounced", bounce_reason: "mailbox is full", bounce_type: "soft", settled_at: null }));
+  assert.equal((await soft.provider.get("msg_2"))?.hardBounce, false);
   assert.equal(known.calls[0]!.url, "http://mailroom.test/v1/messages/msg_1");
 
   assert.equal(await client(() => json(404, { error: "not_found" })).provider.get("msg_x"), null);
@@ -90,7 +109,7 @@ test("get returns the message, or null when the provider does not know it", asyn
 test("search asks by reference and maps the results", async () => {
   const { provider, calls } = client(() => json(200, { messages: [{ id: "msg_1", status: "accepted", bounce_reason: null, settled_at: null }] }));
 
-  assert.deepEqual(await provider.search("ntf 1&x"), [{ id: "msg_1", status: "accepted", bounceReason: null, settledAt: null }]);
+  assert.deepEqual(await provider.search("ntf 1&x"), [{ id: "msg_1", status: "accepted", bounceReason: null, hardBounce: false, settledAt: null }]);
   assert.equal(calls[0]!.url, "http://mailroom.test/v1/messages?reference=ntf%201%26x");
 });
 

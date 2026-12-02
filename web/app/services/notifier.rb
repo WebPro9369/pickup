@@ -1,4 +1,5 @@
-# Talks to the notifier (services/notifier), which queues, renders and sends e-mails.
+# Talks to the notifier (services/notifier), which queues, renders and delivers
+# notifications by e-mail, push and SMS.
 module Notifier
   SIGNATURE_HEADER = "X-Pickup-Signature"
   SIGNATURE_TOLERANCE = 5.minutes
@@ -6,14 +7,21 @@ module Notifier
   module_function
 
   # Asks the notifier to send `template` to `user`. It answers as soon as the
-  # notification is queued: { "id" => "<uuid>", "status" => "queued" }.
-  # `reference` is echoed back in the status webhooks so we can find our record.
-  def deliver(user:, template:, data: {}, reference: nil)
+  # notification is stored: { "id" => "<uuid>", "status" => "pending", ... }.
+  #
+  #   channels        which channels to try, in order (the notifier defaults to e-mail)
+  #   fallback_after  how long a channel gets before the next is tried as well
+  #   group           notifications in different groups take turns in the queue
+  #   reference       echoed back in the status webhooks so we can find our record
+  def deliver(user:, template:, data: {}, reference: nil, channels: nil, fallback_after: nil, group: nil)
     client.post("/notifications", {
-      to: { user_id: user.id, email: user.email, name: user.name },
+      to: { user_id: user.id, email: user.email, name: user.name, phone: user.phone, push_token: user.push_token }.compact,
       template: template,
       data: data,
-      reference: reference
+      reference: reference,
+      channels: channels,
+      fallback_after_ms: fallback_after&.in_milliseconds&.to_i,
+      group: group
     }.compact)
   end
 

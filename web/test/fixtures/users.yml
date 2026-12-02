@@ -1,9 +1,12 @@
 # Everyone's password is "password".
 <% digest = BCrypt::Password.create("password", cost: BCrypt::Engine::MIN_COST) %>
 
+# Maya can be reached every way there is; the others by e-mail only.
 maya:
   name: Maya
   email: maya@example.com
+  phone: "+15551230001"
+  push_token: device-token-maya
   password_digest: <%= digest %>
 
 leo:

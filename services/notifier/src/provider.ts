@@ -1,6 +1,12 @@
-export interface Email {
+import type { Channel } from "./channels.ts";
+
+/** One message for the provider to carry: an e-mail, a push notification or a text. */
+export interface OutboundMessage {
+  channel: Channel;
+  /** E-mail address, device token or phone number, to match the channel. */
   to: string;
-  subject: string;
+  /** E-mail subject or push title. SMS has none. */
+  subject: string | null;
   body: string;
   /** Our own id for the message. The provider lets us search by it later. */
   reference: string;
@@ -12,6 +18,8 @@ export interface ProviderMessage {
   id: string;
   status: ProviderMessageStatus;
   bounceReason: string | null;
+  /** True when a bounce means the address itself is no good ("hard"), not just this message ("soft"). */
+  hardBounce: boolean;
   settledAt: string | null;
 }
 
@@ -32,18 +40,21 @@ export type FailureKind = "temporary" | "rate_limited" | "permanent" | "unknown"
 export class ProviderError extends Error {
   readonly kind: FailureKind;
   readonly retryAfterMs: number | undefined;
+  /** A permanent failure because of who it was addressed to - the address itself is no good. */
+  readonly badAddress: boolean;
 
-  constructor(kind: FailureKind, message: string, retryAfterMs?: number) {
+  constructor(kind: FailureKind, message: string, options: { retryAfterMs?: number; badAddress?: boolean } = {}) {
     super(message);
     this.kind = kind;
-    this.retryAfterMs = retryAfterMs;
+    this.retryAfterMs = options.retryAfterMs;
+    this.badAddress = options.badAddress ?? false;
   }
 }
 
-/** The e-mail provider as the notifier sees it. */
-export interface EmailProvider {
-  /** Hands an e-mail over. Resolves with the provider's message id once it is accepted - which is not yet delivered. */
-  send(email: Email, signal?: AbortSignal): Promise<{ id: string }>;
+/** The messaging provider as the notifier sees it. */
+export interface Provider {
+  /** Hands a message over. Resolves with the provider's message id once it is accepted - which is not yet delivered. */
+  send(message: OutboundMessage, signal?: AbortSignal): Promise<{ id: string }>;
   /** Current state of one message; null if the provider does not know the id. */
   get(id: string, signal?: AbortSignal): Promise<ProviderMessage | null>;
   /** Messages sent with `reference`. Eventually consistent: a very recent message may be missing. */
@@ -57,6 +68,7 @@ interface WireMessage {
   id: string;
   status: ProviderMessageStatus;
   bounce_reason: string | null;
+  bounce_type?: "hard" | "soft" | null;
   settled_at: string | null;
 }
 
@@ -64,11 +76,12 @@ const fromWire = (message: WireMessage): ProviderMessage => ({
   id: message.id,
   status: message.status,
   bounceReason: message.bounce_reason,
+  hardBounce: message.bounce_type === "hard",
   settledAt: message.settled_at,
 });
 
 /** HTTP client for the provider (locally: services/mailroom). */
-export class MailroomClient implements EmailProvider {
+export class MailroomClient implements Provider {
   private readonly baseUrl: string;
   private readonly apiKey: string;
   private readonly lookupTimeoutMs: number;
@@ -81,13 +94,14 @@ export class MailroomClient implements EmailProvider {
     this.request = request;
   }
 
-  async send(email: Email, signal?: AbortSignal): Promise<{ id: string }> {
+  async send(message: OutboundMessage, signal?: AbortSignal): Promise<{ id: string }> {
+    const { subject, ...rest } = message;
     let response: Response;
     try {
       response = await this.request(`${this.baseUrl}/v1/messages`, {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${this.apiKey}` },
-        body: JSON.stringify(email),
+        body: JSON.stringify(subject === null ? rest : message),
         signal,
       });
     } catch (error) {
@@ -109,11 +123,11 @@ export class MailroomClient implements EmailProvider {
 
     if (response.status === 429) {
       const retryAfterMs = body.retry_after_ms ?? Number(response.headers.get("retry-after") ?? 1) * 1000;
-      throw new ProviderError("rate_limited", "provider says we are sending too fast", retryAfterMs);
+      throw new ProviderError("rate_limited", "provider says we are sending too fast", { retryAfterMs });
     }
     // 4xx about the message itself. (401/403 are about us, and may be fixed by a deploy: keep trying.)
     if (response.status >= 400 && response.status < 500 && response.status !== 401 && response.status !== 403 && response.status !== 408) {
-      throw new ProviderError("permanent", `provider rejected the message: ${detail}`);
+      throw new ProviderError("permanent", `provider rejected the message: ${detail}`, { badAddress: body.error === "invalid_recipient" });
     }
     throw new ProviderError("temporary", `provider answered ${response.status}`);
   }

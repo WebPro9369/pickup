@@ -3,18 +3,19 @@ import { setTimeout as sleep } from "node:timers/promises";
 import Fastify, { type FastifyInstance } from "fastify";
 import type { Config } from "./config.ts";
 import { RequestLogController } from "./logging.ts";
-import { Mailroom, present, toReceipt, type Chaos, type NewMessage } from "./mailroom.ts";
+import { CHANNELS, Mailroom, present, toReceipt, type Channel, type Chaos, type NewMessage } from "./mailroom.ts";
 import { ReceiptSender } from "./receipts.ts";
 
 const messageSchema = {
   body: {
     type: "object",
-    required: ["to", "subject", "body"],
+    required: ["to", "body"],
     additionalProperties: false,
     properties: {
-      to: { type: "string", pattern: "^[^@\\s]+@[^@\\s]+$" },
-      subject: { type: "string", minLength: 1 },
-      body: { type: "string" },
+      channel: { type: "string", enum: [...CHANNELS] },
+      to: { type: "string", minLength: 1, maxLength: 320 },
+      subject: { type: "string" },
+      body: { type: "string", minLength: 1 },
       reference: { type: "string", minLength: 1, maxLength: 200 },
     },
   },
@@ -45,11 +46,11 @@ export interface MailroomApp {
 
 export function buildApp(config: Config, overrides: { fetch?: typeof fetch; random?: () => number } = {}): MailroomApp {
   const app = Fastify({ logger: config.logger, logController: new RequestLogController() });
-  const mailroom = new Mailroom({ ...config.chaos }, config.rateLimit, overrides.random);
+  const mailroom = new Mailroom({ ...config.chaos }, config.rateLimits, overrides.random);
   const receipts = new ReceiptSender(config.receiptUrls, config.receiptSecret, app.log, overrides.fetch);
 
   mailroom.onSettled = (message) => {
-    app.log.info({ id: message.id, to: message.to }, `${message.status} "${message.subject}" to ${message.to}`);
+    app.log.info({ id: message.id, channel: message.channel, to: message.to }, `${message.channel} ${message.status}: "${message.subject || message.body.slice(0, 40)}" to ${message.to}`);
 
     const roll = mailroom.random();
     if (roll < mailroom.chaos.dropReceiptRate) {
@@ -77,17 +78,19 @@ export function buildApp(config: Config, overrides: { fetch?: typeof fetch; rand
 
   // --- The API a customer integrates against ---------------------------------
 
-  // Accepts an e-mail for delivery. "Accepted" is not "delivered": the outcome
-  // arrives later as a receipt, and can be asked for with the GET endpoints.
+  // Accepts a message (e-mail, push or SMS) for delivery. "Accepted" is not
+  // "delivered": the outcome arrives later as a receipt, and can be asked for
+  // with the GET endpoints.
   //   202 - accepted
   //   422 - this message will never be accepted (bad recipient); do not retry
-  //   429 - over the rate limit; Retry-After says when to try again
+  //   429 - over this channel's rate limit; Retry-After says when to try again
   //   503 - temporary trouble; nothing was accepted
   app.post<{ Body: NewMessage }>("/v1/messages", { schema: messageSchema }, async (request, reply) => {
     const { chaos } = mailroom;
     const message = request.body;
+    const channel: Channel = message.channel ?? "email";
 
-    const waitMs = mailroom.throttle();
+    const waitMs = mailroom.throttle(channel);
     if (waitMs > 0) {
       return reply
         .code(429)
@@ -105,9 +108,9 @@ export function buildApp(config: Config, overrides: { fetch?: typeof fetch; rand
       mailroom.counters.refused += 1;
       return reply.code(503).send({ error: "temporarily_unavailable" });
     }
-    if (mailroom.isAlwaysRejected(message.to) || roll < chaos.failureRate + chaos.rejectRate) {
+    if (mailroom.isUndeliverable(channel, message.to) || roll < chaos.failureRate + chaos.rejectRate) {
       mailroom.counters.rejected += 1;
-      return reply.code(422).send({ error: "invalid_recipient", message: `${message.to} cannot receive mail` });
+      return reply.code(422).send({ error: "invalid_recipient", message: `${message.to} cannot receive ${channel} messages` });
     }
 
     const accepted = mailroom.accept(message);
@@ -138,11 +141,16 @@ export function buildApp(config: Config, overrides: { fetch?: typeof fetch; rand
 
   // --- Development helpers ---------------------------------------------------
 
-  // What actually reached people's inboxes, newest first.
-  app.get("/inbox", async () => {
-    const emails = mailroom.inbox().map((message) => ({ ...present(message), body: message.body }));
-    return { count: emails.length, emails };
-  });
+  // What actually reached people, newest first: inboxes, lock screens and phones alike.
+  // `?channel=sms` narrows it down. (`emails` is the same list under its older name.)
+  app.get<{ Querystring: { channel?: Channel } }>(
+    "/inbox",
+    { schema: { querystring: { type: "object", properties: { channel: { type: "string", enum: [...CHANNELS] } } } } },
+    async (request) => {
+      const messages = mailroom.inbox(request.query.channel).map((message) => ({ ...present(message), body: message.body }));
+      return { count: messages.length, messages, emails: messages };
+    }
+  );
 
   app.delete("/inbox", async (_request, reply) => {
     const cleared = mailroom.clear();
@@ -159,7 +167,7 @@ export function buildApp(config: Config, overrides: { fetch?: typeof fetch; rand
   });
 
   // How the customer has been treating us. `rate_limited` above zero means it sent too fast.
-  app.get("/stats", async () => ({ ...mailroom.counters, rate_limit: config.rateLimit }));
+  app.get("/stats", async () => ({ ...mailroom.counters, by_channel: mailroom.byChannel, rate_limits: config.rateLimits }));
 
   return { app, mailroom, receipts };
 }
