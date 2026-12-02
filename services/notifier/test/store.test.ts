@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { after, before, beforeEach, test } from "node:test";
-import type { NotificationStore, NewNotification } from "../src/store.ts";
+import { NotificationStore, type NewNotification } from "../src/store.ts";
+import { compose } from "../src/templates.ts";
 import { createTestDatabase, deliveryOn, maya, newNotification, newStore, type TestDatabase } from "./helpers.ts";
 
 let db: TestDatabase;
@@ -968,6 +969,68 @@ test("a maintenance task is claimed by one instance per interval", async () => {
   const { maintenance } = await store.stats();
   assert.deepEqual(maintenance.purge?.last_result, { notifications: 3 });
   assert.ok(maintenance.purge?.last_run_at);
+});
+
+// --- Logging ---------------------------------------------------------------------
+
+function loggingStore(trace: boolean) {
+  const lines: string[] = [];
+  const log = { info: (message: string) => void lines.push(message), error: (message: string) => void lines.push(`ERROR ${message}`) };
+  return { lines, traced: new NotificationStore(db.pool, compose, { log, trace }) };
+}
+
+test("the store announces itself once when it is created", () => {
+  const { lines } = loggingStore(false);
+
+  assert.equal(lines.length, 1);
+  assert.match(lines[0]!, /^store\.ts: NotificationStore ready with \d+ operations; start with TRACE_STORE=1 to log each one as it runs$/);
+});
+
+test("without tracing, operations log nothing", async () => {
+  const { lines, traced } = loggingStore(false);
+
+  await traced.enqueue(newNotification());
+  await traced.claim("worker-a", "email", 1, 5000);
+
+  assert.equal(lines.length, 1, "only the start-up line");
+});
+
+test("with tracing, each operation logs what it was called with, what came back, and how long it took", async () => {
+  const { lines, traced } = loggingStore(true);
+
+  const notification = await traced.enqueue(newNotification());
+  const [delivery] = await traced.claim("worker-a", "email", 1, 5000);
+  await traced.markSent(delivery!.id, "worker-a", "msg_1", 60_000);
+
+  assert.match(lines[0]!, /tracing is on/);
+  const calls = lines.slice(1).map((line) => line.replace(/ in \d+ms$/, ""));
+  assert.ok(calls.includes(`store.ts: enqueue({reference, recipient, template, data}) -> pending ${notification.id.slice(0, 8)}`), calls.join("\n"));
+  assert.ok(calls.includes('store.ts: claim("worker-a", "email", 1, 5000) -> 1 row(s)'));
+  assert.ok(calls.includes(`store.ts: markSent("${delivery!.id}", "worker-a", "msg_1", 60000) -> true`));
+  // The internal steps a call sets off are traced too.
+  assert.ok(calls.some((line) => line.startsWith("store.ts: startNextChannel(")), "enqueue started the first channel");
+  assert.ok(calls.some((line) => line.startsWith("store.ts: progress(")), "markSent brought the notification up to date");
+  assert.ok(lines.slice(1).every((line) => / in \d+ms$/.test(line)));
+});
+
+test("with tracing, calls that find nothing are counted, not logged one by one", async () => {
+  const { lines, traced } = loggingStore(true);
+
+  for (let i = 0; i < 5; i += 1) {
+    await traced.claim("worker-a", "email", 4, 5000);
+    await traced.escalateDue(10);
+    await traced.dueCounts(4);
+  }
+
+  assert.equal(lines.length, 1, "fifteen empty polls, no lines (the summary comes every ten seconds)");
+});
+
+test("with tracing, an operation that throws is logged as an error and still throws", async () => {
+  const { lines, traced } = loggingStore(true);
+
+  await assert.rejects(traced.findDelivery("not-a-uuid"));
+
+  assert.match(lines.at(-1)!, /^ERROR store\.ts: findDelivery\("not-a-uuid"\) threw after \d+ms: invalid input syntax for type uuid/);
 });
 
 // --- Webhook outbox and stats ----------------------------------------------------

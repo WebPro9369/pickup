@@ -195,6 +195,26 @@ export interface QueueStats {
   maintenance: Record<string, { last_run_at: string | null; last_result: unknown }>;
 }
 
+/** Where the store writes its own log lines. Fastify's logger fits; so does `console`. */
+export interface StoreLog {
+  info(message: string): void;
+  error(message: string): void;
+}
+
+export interface StoreOptions {
+  log?: StoreLog;
+  /**
+   * Log every operation as it runs: which one, with what, what came back and
+   * how long it took. Off by default - at one line per query it is a lot.
+   */
+  trace?: boolean;
+}
+
+// With tracing on: how often the operations that found nothing to do are summed up in one line.
+const IDLE_SUMMARY_EVERY_MS = 10_000;
+// Operations that are not worth a line of their own even when tracing.
+const UNTRACED = new Set(["constructor", "installTracing", "noteIdle", "ping"]);
+
 /** Turns a notification and a channel into an address and content, or null if the recipient has no such address. */
 export type Compose = (notification: Pick<Notification, "recipient" | "template" | "data">, channel: Channel) => Composed | null;
 
@@ -231,10 +251,83 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export class NotificationStore {
   private readonly pool: pg.Pool;
   private readonly compose: Compose;
+  private readonly log: StoreLog | null;
+  /** While tracing: how many times each operation has come back empty since the last summary. */
+  private idle = new Map<string, number>();
+  private idleSince = performance.now();
 
-  constructor(pool: pg.Pool, compose: Compose) {
+  constructor(pool: pg.Pool, compose: Compose, options: StoreOptions = {}) {
     this.pool = pool;
     this.compose = compose;
+    this.log = options.log ?? null;
+
+    const operations = Object.getOwnPropertyNames(NotificationStore.prototype).filter((name) => !UNTRACED.has(name));
+    if (options.trace) this.installTracing(operations);
+    // One line at start-up, so there is no doubt this file is loaded and in use.
+    this.log?.info(
+      `store.ts: NotificationStore ready with ${operations.length} operations; ` +
+        (options.trace ? "tracing is on, so every one of them is logged as it runs" : "start with TRACE_STORE=1 to log each one as it runs")
+    );
+  }
+
+  // --- Tracing -------------------------------------------------------------------
+
+  /**
+   * Replaces each operation on this instance with a version that logs the call:
+   *
+   *   store.ts: claim("notifier-4002", "email", 4, 30000) -> 2 row(s) in 3ms
+   *
+   * Internal steps (`progress`, `conclude`, `startNextChannel`, ...) are traced
+   * too, so a single request shows up as the chain of things it set off.
+   *
+   * The worker polls several operations about once a second, and most of the
+   * time they find nothing. Logging each of those would bury everything else,
+   * so a call that comes back empty is only counted (`noteIdle`), and the
+   * counts are printed in one line every ten seconds.
+   */
+  private installTracing(operations: string[]): void {
+    const self = this as unknown as Record<string, (...args: unknown[]) => unknown>;
+
+    for (const name of operations) {
+      const original = self[name]!.bind(this);
+
+      self[name] = (...args: unknown[]) => {
+        const startedAt = performance.now();
+        const finish = (result: unknown, failed = false) => {
+          const ms = Math.round(performance.now() - startedAt);
+          if (failed) this.log?.error(`store.ts: ${name}(${describeArgs(args)}) threw after ${ms}ms: ${(result as Error).message}`);
+          else if (cameBackEmpty(result)) this.noteIdle(name);
+          else this.log?.info(`store.ts: ${name}(${describeArgs(args)}) -> ${describeResult(result)} in ${ms}ms`);
+        };
+
+        const outcome = original(...args);
+        if (!(outcome instanceof Promise)) {
+          finish(outcome);
+          return outcome;
+        }
+        return outcome.then(
+          (result) => {
+            finish(result);
+            return result;
+          },
+          (error: unknown) => {
+            finish(error, true);
+            throw error;
+          }
+        );
+      };
+    }
+  }
+
+  private noteIdle(operation: string): void {
+    this.idle.set(operation, (this.idle.get(operation) ?? 0) + 1);
+    const elapsedMs = performance.now() - this.idleSince;
+    if (elapsedMs < IDLE_SUMMARY_EVERY_MS) return;
+
+    const counts = [...this.idle].map(([name, times]) => `${name} x${times}`).join(", ");
+    this.log?.info(`store.ts: in the last ${Math.round(elapsedMs / 1000)}s these ran and found nothing to do - ${counts}`);
+    this.idle = new Map();
+    this.idleSince = performance.now();
   }
 
   // --- Intake ------------------------------------------------------------------
@@ -1199,6 +1292,51 @@ function happenedAt(type: string, notification: Notification): Date {
     "notification.failed": notification.failed_at,
   }[type];
   return at ?? notification.updated_at;
+}
+
+// --- Helpers for tracing -----------------------------------------------------------
+
+/**
+ * "Found nothing": an empty list, zero, false, null, or an object whose values are all of those.
+ * An operation that returns nothing at all (`undefined`) did its work; that is logged as "done".
+ */
+function cameBackEmpty(result: unknown): boolean {
+  if (result === null || result === false || result === 0) return true;
+  if (Array.isArray(result)) return result.length === 0;
+  if (typeof result === "object" && !(result instanceof Date)) {
+    const values = Object.values(result);
+    return values.length > 0 && values.every((value) => value === 0 || value === null || value === false);
+  }
+  return false;
+}
+
+/** Arguments, short enough for one line: ids, names and numbers in full, anything bulky by its shape. */
+function describeArgs(args: unknown[]): string {
+  return args
+    .map((arg) => {
+      if (typeof arg === "string") return JSON.stringify(arg.length > 40 ? `${arg.slice(0, 37)}...` : arg);
+      if (typeof arg === "number" || typeof arg === "boolean" || arg === null || arg === undefined) return String(arg);
+      if (typeof arg === "function") return "fn";
+      if (Array.isArray(arg)) return `[${arg.length} item(s)]`;
+      const record = arg as Record<string, unknown>;
+      // A notification or delivery passed between internal steps: its kind and the start of its id.
+      if (typeof record.id === "string" && typeof record.status === "string") return `${record.status} ${record.id.slice(0, 8)}`;
+      const keys = Object.keys(record);
+      // Anything else with many fields is a database client or the like.
+      return keys.length <= 6 ? `{${keys.join(", ")}}` : "{...}";
+    })
+    .join(", ");
+}
+
+function describeResult(result: unknown): string {
+  if (result === undefined) return "done";
+  if (Array.isArray(result)) return `${result.length} row(s)`;
+  if (typeof result === "object" && result !== null) {
+    const record = result as Record<string, unknown>;
+    if (typeof record.id === "string" && typeof record.status === "string") return `${record.status} ${record.id.slice(0, 8)}`;
+    return JSON.stringify(result).slice(0, 80);
+  }
+  return String(result);
 }
 
 const iso = (date: Date | null) => date?.toISOString() ?? null;

@@ -154,7 +154,10 @@ const OPEN_ROUTES = new Set(["/health", "/provider/receipts"]);
 
 export function buildNotifier(config: Config, pool: pg.Pool, overrides: NotifierOverrides = {}): Notifier {
   const app = Fastify({ logger: config.logger, logController: new RequestLogController() });
-  const store = new NotificationStore(pool, compose);
+  const store = new NotificationStore(pool, compose, {
+    log: { info: (message) => app.log.info(message), error: (message) => app.log.error(message) },
+    trace: config.traceStore,
+  });
   const provider = overrides.provider ?? new MailroomClient(config.provider);
   const limiters = perChannel((channel) => new SharedRateLimiter(pool, sharedName(channel), config.rateLimits[channel]));
   const breakers = perChannel(

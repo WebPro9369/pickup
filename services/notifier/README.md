@@ -414,6 +414,31 @@ Signed `X-Pickup-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256 of "<t>.<raw bo
 `LOG_LEVEL=debug` adds the quiet ones, `LOG_FORMAT=json` prints every structured field as JSON, and
 `LOG=off` silences the service. See `src/logging.ts`.
 
+### Watching the store work
+
+`src/store.ts` logs one line when it is created, so you can see it is loaded:
+
+```
+[12:21:52] INFO: store.ts: NotificationStore ready with 40 operations; start with TRACE_STORE=1 to log each one as it runs
+```
+
+With `TRACE_STORE=1` it logs every operation as it runs — what it was called with, what came back
+and how long it took — including the internal steps a call sets off, so one notification reads as
+the chain of things that happened to it:
+
+```
+[12:21:52] INFO: store.ts: enqueue({...}) -> pending 72144097 in 6ms
+[12:21:52] INFO: store.ts: claim("notifier-4002", "email", 1, 30000) -> 1 row(s) in 2ms
+[12:21:53] INFO: store.ts: progress({...}, sent 99995fe4) -> done in 6ms
+[12:21:53] INFO: store.ts: markSent("99995fe4-…", "notifier-4002", "msg_aba8…", 10000) -> true in 9ms
+[12:21:54] INFO: store.ts: applyOutcome({status, providerMessageId, reference, occurredAt, reason, hard}) -> applied in 5ms
+[12:22:03] INFO: store.ts: in the last 11s these ran and found nothing to do - releaseDigests x13, escalateDue x12, claimForVerification x12, dueCounts x11
+```
+
+The worker polls several operations about once a second. Those that come back empty are counted
+and summed up in one line every ten seconds, as in the last line above, so they do not bury the
+rest. Tracing is off by default: at a line per query it is a lot.
+
 ## Known limitations
 
 - **No de-duplication on the way in.** Posting the same notification twice queues it twice. The API

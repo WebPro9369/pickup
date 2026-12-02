@@ -24,6 +24,7 @@ type DeepPartial<T> = { [K in keyof T]?: T[K] extends object ? DeepPartial<T[K]>
 export function testConfig(overrides: DeepPartial<Config> = {}): Config {
   const base: Config = {
     instance: "notifier-test",
+    traceStore: false,
     port: 0,
     internalToken: INTERNAL_TOKEN,
     database: loadDatabaseConfig({ ...process.env, NODE_ENV: "test" }),

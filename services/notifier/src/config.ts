@@ -116,6 +116,8 @@ export interface WebhookConfig {
 export interface Config {
   /** Names this instance in leases and logs. Several instances share one database. */
   instance: string;
+  /** Log every call into the store (TRACE_STORE=1): which parts of src/store.ts run, and when. */
+  traceStore: boolean;
   port: number;
   /** Bearer token Rails presents on every request. */
   internalToken: string;
@@ -151,6 +153,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const port = number(env.PORT, 4002);
   return {
     instance: env.NOTIFIER_INSTANCE ?? `notifier-${port}`,
+    traceStore: env.TRACE_STORE === "1",
     port,
     internalToken: env.INTERNAL_API_TOKEN ?? "dev-internal-token",
     database: loadDatabaseConfig(env),

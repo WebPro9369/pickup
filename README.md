@@ -184,6 +184,7 @@ Everything has a development default, so you don't need to set any of these.
 | `NOTIFIER_URLS` | `http://localhost:4002,http://localhost:4003` | web |
 | `NOTIFIER_WEBHOOK_SECRET` | `dev-notifier-webhook-secret` | web, notifier |
 | `COMMENT_DIGEST_SECONDS` | `60` | web |
+| `TRACE_STORE` | off; `1` logs every operation in the notifier's `src/store.ts` as it runs | notifier |
 | `WEBHOOK_URL` | `http://localhost:3000/internal/notification_events` | notifier |
 | `INTERNAL_API_TOKEN` | `dev-internal-token` | web, realtime, notifier |
 | `REALTIME_JWT_SECRET` | `dev-realtime-jwt-secret` | web, realtime |
