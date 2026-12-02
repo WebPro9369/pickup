@@ -9,4 +9,5 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
 }
 
 await app.listen({ port: config.port, host: "0.0.0.0" });
-app.log.info(`pretending to be an e-mail provider: at most ${config.rateLimit.perSecond} sends/s, receipts to ${config.receiptUrls.join(", ") || "(nowhere)"}`);
+const limits = Object.entries(config.rateLimits).map(([channel, limit]) => `${channel} ${limit.perSecond}/s`).join(", ");
+app.log.info(`pretending to be a messaging provider (${limits}), receipts to ${config.receiptUrls.join(", ") || "(nowhere)"}`);

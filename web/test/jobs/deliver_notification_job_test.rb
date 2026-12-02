@@ -3,18 +3,20 @@ require "test_helper"
 class DeliverNotificationJobTest < ActiveJob::TestCase
   setup do
     @notification = Notification.create!(
-      user: users(:maya), template: "participant_joined", data: { participant_name: "Sam", event_title: "Basketball" }
+      user: users(:leo), template: "participant_joined", data: { participant_name: "Sam", event_title: "Basketball", event_id: 7 }
     )
   end
 
   test "hands the notification to the notifier and records its id" do
-    request = stub_notifier(body: { id: "44444444-4444-4444-8444-444444444444", status: "queued" }).with(
+    request = stub_notifier(body: { id: "44444444-4444-4444-8444-444444444444", status: "pending" }).with(
       # A hash, not a JSON string: the data comes back from a jsonb column in its own key order.
       body: {
-        to: { user_id: users(:maya).id, email: "maya@example.com", name: "Maya" },
+        to: { user_id: users(:leo).id, email: "leo@example.com", name: "Leo" },
         template: "participant_joined",
-        data: { participant_name: "Sam", event_title: "Basketball" },
-        reference: @notification.id.to_s
+        data: { participant_name: "Sam", event_title: "Basketball", event_id: 7 },
+        reference: @notification.id.to_s,
+        channels: %w[email],
+        group: "event:7"
       }
     )
 
@@ -23,6 +25,32 @@ class DeliverNotificationJobTest < ActiveJob::TestCase
     assert_requested request, times: 1
     assert @notification.reload.accepted?
     assert_equal "44444444-4444-4444-8444-444444444444", @notification.notifier_id
+  end
+
+  test "an important notification is sent with its full plan: every channel, and a fallback time" do
+    cancelled = Notification.create!(user: users(:maya), template: "event_cancelled", data: { event_title: "Basketball" })
+    request = stub_notifier.with(
+      body: hash_including(
+        "to" => hash_including("phone" => "+15551230001", "push_token" => "device-token-maya"),
+        "channels" => %w[email push sms], "fallback_after_ms" => 120_000
+      )
+    )
+
+    DeliverNotificationJob.perform_now(cancelled.id)
+
+    assert_requested request
+  end
+
+  test "a comment notification asks to be digested with the others on its event" do
+    comment = Notification.create!(user: users(:leo), template: "comment_created", data: { author_name: "Sam", event_title: "Basketball", excerpt: "hi", event_id: 7 })
+    request = stub_notifier(body: { id: SecureRandom.uuid, status: "held" }).with(
+      body: hash_including("group" => "event:7", "digest" => { "key" => "comment_created:event:7", "window_ms" => 60_000 })
+    )
+
+    DeliverNotificationJob.perform_now(comment.id)
+
+    assert_requested request
+    assert comment.reload.accepted?, "held by the notifier is still accepted as far as we are concerned"
   end
 
   test "does nothing for a notification that was already handed over" do

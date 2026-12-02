@@ -12,4 +12,6 @@ class User < ApplicationRecord
   validates :name, presence: true, length: { maximum: 60 }
   validates :email, presence: true, uniqueness: true, format: { with: URI::MailTo::EMAIL_REGEXP }
   validates :password, length: { minimum: 8 }, allow_nil: true
+  # Optional extra ways to reach someone; see Notification::PLANS.
+  validates :phone, format: { with: /\A\+[0-9]{7,15}\z/, message: "must be in international format, e.g. +15551230001" }, allow_blank: true
 end

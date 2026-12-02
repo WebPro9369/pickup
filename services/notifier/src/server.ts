@@ -33,7 +33,10 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
 
 await notifier.app.listen({ port: config.port, host: "0.0.0.0" });
 notifier.start();
+const rates = Object.entries(config.rateLimits)
+  .map(([channel, limit]) => `${channel} ${limit.perSecond}/s`)
+  .join(", ");
 notifier.app.log.info(
-  `${config.instance}: delivering with concurrency ${config.worker.concurrency}, sharing ${config.rateLimit.perSecond}/s with every other instance, ` +
+  `${config.instance}: delivering with concurrency ${config.worker.concurrency}, sharing ${rates} with every other instance, ` +
     `provider at ${config.provider.url}, webhooks to ${notifier.dispatcher.enabled ? config.webhook.url : "(disabled)"}`
 );

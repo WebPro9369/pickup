@@ -17,7 +17,7 @@ module ServiceStubs
       .to_return(status: status, body: body.to_json, headers: { "Content-Type" => "application/json" })
   end
 
-  def stub_notifier(status: 202, body: { id: SecureRandom.uuid, status: "queued" })
+  def stub_notifier(status: 202, body: { id: SecureRandom.uuid, status: "pending", channels: %w[email] })
     stub_request(:post, NOTIFIER_URL)
       .to_return(status: status, body: body.to_json, headers: { "Content-Type" => "application/json" })
   end

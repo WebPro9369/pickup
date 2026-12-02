@@ -1,10 +1,17 @@
 # Demo data for development. Safe to run more than once.
 # Every account's password is "password".
 
+# Some people can also be reached by push or text message, some only by e-mail:
+# enough variety to see the notifier fall back from one channel to the next.
+phones = { "Maya" => "+15551230001", "Leo" => "+15551230002", "Priya" => "+15551230004", "Diego" => "+15551230007" }
+with_the_app = %w[Maya Sam Priya Aiko]
+
 people = %w[Maya Leo Sam Priya Jonas Aiko Diego Noor].map do |name|
   User.find_or_create_by!(email: "#{name.downcase}@example.com") do |user|
     user.name = name
     user.password = "password"
+    user.phone = phones[name]
+    user.push_token = "device-token-#{name.downcase}" if with_the_app.include?(name)
   end
 end
 maya, leo, sam, priya, jonas, aiko, diego, noor = people

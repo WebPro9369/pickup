@@ -27,8 +27,8 @@ This repository is the starting point for a take-home exercise. **Your task is d
 | --- | --- | --- | --- |
 | [`web/`](web) | Rails 8.1, Postgres, Solid Queue, Minitest | 3000 | The product: accounts, events, joining, comments. Server-rendered HTML. Tracks what happened to every e-mail it asked for. |
 | [`services/realtime/`](services/realtime/README.md) | Node, TypeScript, Fastify, `ws` | 4001 | Pushes live updates to open event pages. Rails publishes over HTTP; browsers subscribe over WebSocket. Numbers every message so reconnecting clients can resume, tracks who is on a page, and polices slow or noisy connections. |
-| [`services/notifier/`](services/notifier/README.md) | Node, TypeScript, Fastify, `pg` | 4002, 4003 | Accepts notifications into a Postgres-backed queue and delivers them in the background, as **two instances** that share the queue, one rate limit and one circuit breaker. Classifies provider failures, never retries a send whose outcome is unknown without asking the provider first, confirms delivery from receipts, and reports every step to Rails by signed webhook. |
-| [`services/mailroom/`](services/mailroom/README.md) | Node, TypeScript, Fastify | 4010 | **Not part of the product.** A local stand-in for a third-party e-mail API: rate limited, slow, sometimes failing, sometimes accepting a message without answering, with eventually-consistent search and unreliable delivery receipts. No account or network needed. |
+| [`services/notifier/`](services/notifier/README.md) | Node, TypeScript, Fastify, `pg` | 4002, 4003 | Accepts notifications with a plan — e-mail, then push, then SMS — into a Postgres-backed queue and carries them out in the background, as **two instances** that share the queue and, per channel, one rate limit and one circuit breaker. Tunes its own sending rate to what the provider will take. Queues fairly between events, digests bursts into one message, falls back between channels, never retries a send whose outcome is unknown without asking the provider first, keeps a suppression list and a replayable dead-letter list, cleans up after itself, and reports every step to Rails by signed webhook. |
+| [`services/mailroom/`](services/mailroom/README.md) | Node, TypeScript, Fastify | 4010 | **Not part of the product.** A local stand-in for a third-party messaging API (e-mail, push, SMS): rate limited per channel, slow, sometimes failing, sometimes accepting a message without answering, with hard and soft bounces, eventually-consistent search and unreliable delivery receipts. No account or network needed. |
 
 Rails never calls the Node services during a web request. Model callbacks enqueue jobs
 (`web/app/jobs`) and the jobs make the HTTP calls through small clients in `web/app/services`.
@@ -102,13 +102,18 @@ left off; the gateway replays what it missed, or tells it to `resync`, in which 
 re-fetches its state from Rails. Before the token expires the page gets a fresh one from
 `GET /realtime_token`.
 
-**Rails → notifier.** Every e-mail starts as a `Notification` row in Rails. `DeliverNotificationJob`
-posts it to `POST /notifications` on one of the notifier instances, picked at random; the notifier
-stores it and answers `202 queued` straight away. Templates live in the notifier
-(`services/notifier/src/templates.ts`).
+**Rails → notifier.** Everything we tell a user starts as a `Notification` row in Rails.
+`DeliverNotificationJob` posts it to `POST /notifications` on one of the notifier instances, picked
+at random, with every address the user has (e-mail, phone, push token), a plan
+(`Notification::PLANS` — most things are e-mail only; a cancelled event goes e-mail → push → SMS
+with two minutes between), and the event as its `group`, so that one busy event cannot delay
+everyone else's. Comment notifications also ask to be **digested**: the notifier holds them for a
+minute (`COMMENT_DIGEST_SECONDS`) and sends each person one message per event, however many comments
+arrived. The notifier stores it and answers `202` straight away. Templates live in the
+notifier (`services/notifier/src/templates.ts`).
 
-**Notifier → mailroom.** A worker on either instance sends the e-mail to the provider, tagged with
-the notification's id. The provider answers `202` (accepted, not yet delivered), refuses, rate
+**Notifier → mailroom.** A worker on either instance sends each channel's message to the provider,
+tagged with its delivery id. The provider answers `202` (accepted, not yet delivered), refuses, rate
 limits, or says nothing at all. When it says nothing the notifier does not guess: it searches the
 provider for that id before deciding whether to retry.
 
@@ -116,8 +121,8 @@ provider for that id before deciding whether to retry.
 bounced — to whichever notifier instance it reaches. Receipts can be late, duplicated or missing, so
 the notifier also asks when one is overdue.
 
-**Notifier → Rails.** Each step — `sent`, then `delivered` or `bounced`, or `failed` — is posted as a
-signed webhook to `POST /internal/notification_events` (`Internal::NotificationEventsController`),
+**Notifier → Rails.** Each step — `sent`, then `delivered` (and by which channel) or `failed` (and
+why, channel by channel) — is posted as a signed webhook to `POST /internal/notification_events` (`Internal::NotificationEventsController`),
 and Rails moves the `Notification` forward. Webhooks are delivered at least once and in no
 particular order.
 
@@ -138,8 +143,13 @@ curl -s -H "Authorization: Bearer dev-mailroom-key" localhost:4010/inbox
 curl -s -X PUT -H "Authorization: Bearer dev-mailroom-key" -H "Content-Type: application/json" -d '{"failureRate": 0.5, "ghostRate": 0.2}' localhost:4010/chaos
 ```
 
-`GET localhost:4010/stats` counts what the provider accepted, refused and rate limited. Mail to
-anything `@invalid.test` is always rejected and to anything `@bounce.test` always bounces.
+`GET localhost:4010/stats` counts what the provider accepted, refused and rate limited, per channel.
+Mail to anything `@invalid.test` is always rejected and to anything `@bounce.test` always bounces;
+push tokens and phone numbers have equivalents (see mailroom's README).
+
+The notifier has its own operator endpoints, on either instance, with the internal token: the
+suppression list (`GET /suppressions`), and notifications nothing could deliver, which can be
+replayed (`GET /dead-letters`, `POST /dead-letters/replay`).
 
 All the Node services log what they are doing, which is the quickest way to see a failure as it
 happens — a publish that reached nobody, or the provider timing out after delivering:
@@ -173,6 +183,8 @@ Everything has a development default, so you don't need to set any of these.
 | `REALTIME_URL` / `REALTIME_PUBLIC_URL` | `http://localhost:4001` / `ws://localhost:4001` | web |
 | `NOTIFIER_URLS` | `http://localhost:4002,http://localhost:4003` | web |
 | `NOTIFIER_WEBHOOK_SECRET` | `dev-notifier-webhook-secret` | web, notifier |
+| `COMMENT_DIGEST_SECONDS` | `60` | web |
+| `TRACE_STORE` | off; `1` logs every operation in the notifier's `src/store.ts` as it runs | notifier |
 | `WEBHOOK_URL` | `http://localhost:3000/internal/notification_events` | notifier |
 | `INTERNAL_API_TOKEN` | `dev-internal-token` | web, realtime, notifier |
 | `REALTIME_JWT_SECRET` | `dev-realtime-jwt-secret` | web, realtime |

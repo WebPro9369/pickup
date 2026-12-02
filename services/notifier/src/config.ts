@@ -1,4 +1,5 @@
 import type { FastifyServerOptions } from "fastify";
+import type { Channel } from "./channels.ts";
 import { loggerOptions } from "./logging.ts";
 
 export interface DatabaseConfig {
@@ -35,6 +36,8 @@ export interface WorkerConfig {
   receiptTimeoutMs: number;
   /** How long to keep asking before leaving a notification as "sent, never confirmed". */
   receiptGiveUpMs: number;
+  /** A digest bucket is closed early once it holds this many notifications. */
+  digestMaxItems: number;
 }
 
 export interface ProviderConfig {
@@ -46,8 +49,44 @@ export interface ProviderConfig {
   lookupTimeoutMs: number;
 }
 
+export interface MaintenanceConfig {
+  /** How long finished notifications and delivered webhook events are kept. Dead letters are kept three times as long. */
+  retentionMs: number;
+  /** How often the purge runs - on one instance at a time, whichever claims it. */
+  intervalMs: number;
+}
+
+/**
+ * How the workers tune their own speed to what the provider can take.
+ * Two knobs are turned, per channel: the shared sending rate (all instances,
+ * in Postgres) and this instance's own limit on sends in flight.
+ */
+export interface AdaptiveConfig {
+  enabled: boolean;
+  /** How often a channel's rate may be changed, across all instances. */
+  intervalMs: number;
+  /** How far back the measurements a decision is based on go. */
+  windowMs: number;
+  /** No decision is taken on fewer sends than this (429s excepted: one is enough). */
+  minSamples: number;
+  /** The 95th-percentile send time we are content with. Twice this counts as struggling. */
+  targetLatencyMs: number;
+  /** Share of sends failing (temporarily, or without an answer) that counts as struggling. */
+  errorThreshold: number;
+  /** The rate is multiplied by this when the provider rate limits us. */
+  backoffFactor: number;
+  /** ...and by this when it is merely struggling. */
+  easeFactor: number;
+  /** When healthy and held back by the rate, it is raised by this share of the ceiling. */
+  recoveryFraction: number;
+  /** The rate never goes below this share of the ceiling. */
+  minRateFraction: number;
+  /** After a circuit breaker closes again, the rate restarts from this share of the ceiling. */
+  slowStartFraction: number;
+}
+
 export interface RateLimitConfig {
-  /** Sends per second the provider lets us make, averaged - across every notifier instance. */
+  /** Sends per second the provider lets us make, averaged - across every notifier instance. This is the ceiling; see AdaptiveConfig. */
   perSecond: number;
   /** How many sends may go out back to back before the average applies. */
   burst: number;
@@ -77,13 +116,19 @@ export interface WebhookConfig {
 export interface Config {
   /** Names this instance in leases and logs. Several instances share one database. */
   instance: string;
+  /** Log every call into the store (TRACE_STORE=1): which parts of src/store.ts run, and when. */
+  traceStore: boolean;
   port: number;
   /** Bearer token Rails presents on every request. */
   internalToken: string;
   database: DatabaseConfig;
   worker: WorkerConfig;
-  rateLimit: RateLimitConfig;
+  /** One allowance per channel: the provider limits e-mail, push and SMS separately. */
+  rateLimits: Record<Channel, RateLimitConfig>;
+  adaptive: AdaptiveConfig;
+  /** Thresholds for the circuit breakers. Each channel has its own breaker; a broken SMS gateway says nothing about e-mail. */
   breaker: BreakerConfig;
+  maintenance: MaintenanceConfig;
   webhook: WebhookConfig;
   provider: ProviderConfig;
   logger: FastifyServerOptions["logger"];
@@ -108,6 +153,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const port = number(env.PORT, 4002);
   return {
     instance: env.NOTIFIER_INSTANCE ?? `notifier-${port}`,
+    traceStore: env.TRACE_STORE === "1",
     port,
     internalToken: env.INTERNAL_API_TOKEN ?? "dev-internal-token",
     database: loadDatabaseConfig(env),
@@ -122,17 +168,37 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       lookupSlaMs: number(env.PROVIDER_LOOKUP_SLA_MS, 5000),
       receiptTimeoutMs: number(env.RECEIPT_TIMEOUT_MS, 10_000),
       receiptGiveUpMs: number(env.RECEIPT_GIVE_UP_MS, 5 * 60_000),
+      digestMaxItems: number(env.DIGEST_MAX_ITEMS, 20),
     },
-    // A notch below what the provider allows (5/s, burst 10): our clock and its clock
-    // are not the same clock, and running right at the limit means tripping it now and then.
-    rateLimit: {
-      perSecond: number(env.PROVIDER_RATE_PER_SECOND, 4.5),
-      burst: number(env.PROVIDER_RATE_BURST, 8),
+    // Each a notch below what the provider allows (e-mail 5/s, push 25/s, SMS 2/s): our
+    // clock and its clock are not the same clock, and running right at the limit means
+    // tripping it now and then.
+    rateLimits: {
+      email: { perSecond: number(env.EMAIL_RATE_PER_SECOND, 4.5), burst: number(env.EMAIL_RATE_BURST, 8) },
+      push: { perSecond: number(env.PUSH_RATE_PER_SECOND, 22), burst: number(env.PUSH_RATE_BURST, 40) },
+      sms: { perSecond: number(env.SMS_RATE_PER_SECOND, 1.8), burst: number(env.SMS_RATE_BURST, 4) },
     },
     breaker: {
       failureThreshold: number(env.BREAKER_FAILURE_THRESHOLD, 5),
       cooldownMs: number(env.BREAKER_COOLDOWN_MS, 10_000),
       trialTimeoutMs: number(env.BREAKER_TRIAL_TIMEOUT_MS, 15_000),
+    },
+    adaptive: {
+      enabled: env.ADAPTIVE_RATES !== "off",
+      intervalMs: number(env.ADAPTIVE_INTERVAL_MS, 5000),
+      windowMs: number(env.ADAPTIVE_WINDOW_MS, 30_000),
+      minSamples: number(env.ADAPTIVE_MIN_SAMPLES, 5),
+      targetLatencyMs: number(env.ADAPTIVE_TARGET_LATENCY_MS, 800),
+      errorThreshold: number(env.ADAPTIVE_ERROR_THRESHOLD, 0.3),
+      backoffFactor: number(env.ADAPTIVE_BACKOFF_FACTOR, 0.7),
+      easeFactor: number(env.ADAPTIVE_EASE_FACTOR, 0.85),
+      recoveryFraction: number(env.ADAPTIVE_RECOVERY_FRACTION, 0.1),
+      minRateFraction: number(env.ADAPTIVE_MIN_RATE_FRACTION, 0.1),
+      slowStartFraction: number(env.ADAPTIVE_SLOW_START_FRACTION, 0.25),
+    },
+    maintenance: {
+      retentionMs: number(env.RETENTION_DAYS, 14) * 24 * 60 * 60 * 1000,
+      intervalMs: number(env.MAINTENANCE_INTERVAL_MS, 10 * 60_000),
     },
     webhook: {
       url: env.WEBHOOK_URL ?? "http://localhost:3000/internal/notification_events",

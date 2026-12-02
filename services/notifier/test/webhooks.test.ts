@@ -33,8 +33,10 @@ test("posts a signed event describing the outcome", async () => {
   assert.equal(event.type, "notification.sent");
   assert.equal(event.notification.id, notification.id);
   assert.equal(event.notification.reference, "rails-17");
-  assert.equal(event.notification.status, "sent");
-  assert.equal("body" in event.notification, false, "e-mail contents are not echoed back");
+  assert.equal(event.channel, "email");
+  assert.equal(event.notification.status, "pending", "handed to the provider, not yet delivered");
+  assert.deepEqual(event.notification.deliveries.map((d: { channel: string; status: string }) => [d.channel, d.status]), [["email", "sent"]]);
+  assert.equal(JSON.stringify(event).includes("Sam is in"), false, "message contents are not echoed back");
 
   assert.equal(await notifier.dispatcher.tick(), 0, "delivered once, not again");
 });

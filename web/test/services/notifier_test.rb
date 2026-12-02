@@ -8,11 +8,11 @@ class NotifierTest < ActiveSupport::TestCase
     "t=#{at.to_i},v1=#{OpenSSL::HMAC.hexdigest('SHA256', secret, "#{at.to_i}.#{body}")}"
   end
 
-  test "deliver posts the recipient, template, data and our reference" do
+  test "deliver posts the recipient with every address they have, the template, data and our reference" do
     maya = users(:maya)
     request = stub_notifier.with(
       body: {
-        to: { user_id: maya.id, email: "maya@example.com", name: "Maya" },
+        to: { user_id: maya.id, email: "maya@example.com", name: "Maya", phone: "+15551230001", push_token: "device-token-maya" },
         template: "participant_joined",
         data: { participant_name: "Sam" },
         reference: "17"
@@ -22,7 +22,29 @@ class NotifierTest < ActiveSupport::TestCase
 
     response = Notifier.deliver(user: maya, template: "participant_joined", data: { participant_name: "Sam" }, reference: "17")
 
-    assert_equal "queued", response["status"]
+    assert_equal "pending", response["status"]
+    assert_requested request
+  end
+
+  test "deliver passes on the channel plan, the fallback time and digest window in milliseconds, and the group" do
+    leo = users(:leo)
+    request = stub_notifier.with(
+      body: {
+        to: { user_id: leo.id, email: "leo@example.com", name: "Leo" },
+        template: "event_cancelled",
+        data: {},
+        channels: %w[email push sms],
+        fallback_after_ms: 120_000,
+        group: "event:7",
+        digest: { key: "comment_created:event:7", window_ms: 60_000 }
+      }.to_json
+    )
+
+    Notifier.deliver(
+      user: leo, template: "event_cancelled", channels: %w[email push sms], fallback_after: 2.minutes, group: "event:7",
+      digest: { key: "comment_created:event:7", window: 1.minute }
+    )
+
     assert_requested request
   end
 

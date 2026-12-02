@@ -1,11 +1,13 @@
 require "test_helper"
 
 class Internal::NotificationEventsTest < ActionDispatch::IntegrationTest
+  # What the notifier sends. Note the status inside: a notification that was merely
+  # sent is still "pending" overall, so it is the event type that says what happened.
   def event_for(notification, type: "notification.sent", **details)
-    status = type.delete_prefix("notification.")
+    overall = { "notification.delivered" => "delivered", "notification.failed" => "failed" }.fetch(type, "pending")
     {
-      id: SecureRandom.uuid, type: type, occurred_at: "2026-01-01T10:00:00Z",
-      notification: { id: notification.notifier_id, reference: notification.id.to_s, status: status, **details }
+      id: SecureRandom.uuid, type: type, occurred_at: "2026-01-01T10:00:00Z", channel: details[:delivered_via],
+      notification: { id: notification.notifier_id, reference: notification.id.to_s, status: overall, **details }
     }
   end
 
@@ -19,14 +21,19 @@ class Internal::NotificationEventsTest < ActionDispatch::IntegrationTest
     assert_equal Time.utc(2026, 1, 1, 10), notification.sent_at
   end
 
-  test "delivered and bounced events settle the notification" do
-    post_notifier_webhook event_for(notifications(:sent), type: "notification.delivered")
-    assert_response :no_content
-    assert notifications(:sent).reload.delivered?
+  test "a delivered event settles the notification and says which channel got through" do
+    post_notifier_webhook event_for(notifications(:sent), type: "notification.delivered", delivered_via: "push")
 
-    post_notifier_webhook event_for(notifications(:accepted), type: "notification.bounced", last_error: "mailbox does not exist")
     assert_response :no_content
-    assert_equal [ "bounced", "mailbox does not exist" ], notifications(:accepted).reload.values_at(:status, :last_error)
+    assert_equal [ "delivered", "push" ], notifications(:sent).reload.values_at(:status, :delivered_via)
+  end
+
+  test "event types we have no use for are acknowledged and ignored" do
+    assert_no_changes -> { notifications(:sent).reload.attributes } do
+      post_notifier_webhook event_for(notifications(:sent), type: "notification.unconfirmed")
+    end
+
+    assert_response :no_content
   end
 
   test "a delivered event carries the send time, for when it arrives first" do
@@ -77,10 +84,10 @@ class Internal::NotificationEventsTest < ActionDispatch::IntegrationTest
   end
 
   test "events for unknown references are acknowledged so they are not retried forever" do
-    post_notifier_webhook({ id: SecureRandom.uuid, type: "notification.sent", notification: { reference: "999999", status: "sent" } })
+    post_notifier_webhook({ id: SecureRandom.uuid, type: "notification.sent", notification: { reference: "999999", status: "pending" } })
     assert_response :no_content
 
-    post_notifier_webhook({ id: SecureRandom.uuid, type: "notification.sent", notification: { status: "sent" } })
+    post_notifier_webhook({ id: SecureRandom.uuid, type: "notification.sent", notification: { status: "pending" } })
     assert_response :no_content
   end
 
