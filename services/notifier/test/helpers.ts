@@ -33,6 +33,11 @@ export function testConfig(overrides: DeepPartial<Config> = {}): Config {
       push: { perSecond: 10_000, burst: 10_000 },
       sms: { perSecond: 10_000, burst: 10_000 },
     },
+    // Off unless a test is about it: a rate that moves by itself makes every other test harder to read.
+    adaptive: {
+      enabled: false, intervalMs: 0, windowMs: 60_000, minSamples: 3, targetLatencyMs: 100, errorThreshold: 0.3,
+      backoffFactor: 0.5, easeFactor: 0.8, recoveryFraction: 0.25, minRateFraction: 0.1, slowStartFraction: 0.25,
+    },
     // Housekeeping only runs when a test asks for it.
     maintenance: { retentionMs: 14 * 24 * 60 * 60 * 1000, intervalMs: 60 * 60 * 1000 },
     breaker: { failureThreshold: 1000, cooldownMs: 50, trialTimeoutMs: 5000 },
@@ -50,6 +55,7 @@ export function testConfig(overrides: DeepPartial<Config> = {}): Config {
       push: { ...base.rateLimits.push, ...overrides.rateLimits?.push },
       sms: { ...base.rateLimits.sms, ...overrides.rateLimits?.sms },
     },
+    adaptive: { ...base.adaptive, ...overrides.adaptive },
     maintenance: { ...base.maintenance, ...overrides.maintenance },
     breaker: { ...base.breaker, ...overrides.breaker },
     webhook: { ...base.webhook, ...overrides.webhook },

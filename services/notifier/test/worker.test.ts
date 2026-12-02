@@ -513,6 +513,129 @@ test("a trial send that is rate limited hands the trial back instead of stalling
   assert.equal(provider.messages.length, 1);
 });
 
+// --- Adaptive sending ------------------------------------------------------------
+
+const adaptive = { adaptive: { enabled: true } };
+const rateOf = async (notifier: TestNotifier, channel: "email" | "push" | "sms" = "email") => (await notifier.limiters[channel].state()).rate;
+
+test("being rate limited lowers the shared rate, for every instance", async () => {
+  const provider = new FakeProvider();
+  const a = testNotifier(db, { instance: "a", ...adaptive, rateLimits: { email: { perSecond: 100, burst: 100 } } }, { provider });
+  const b = testNotifier(db, { instance: "b", ...adaptive, rateLimits: { email: { perSecond: 100, burst: 100 } } }, { provider });
+  provider.script = [{ rateLimited: 10 }];
+  await a.store.enqueue(newNotification());
+
+  await a.worker.tick();
+  await a.worker.idle();
+  await a.worker.tick(); // the next pass looks at how the last sends went
+
+  assert.equal(await rateOf(b), 50, "halved (backoffFactor 0.5 in the test config), and b sees it too");
+  const state = await b.limiters.email.state();
+  assert.deepEqual([state.adjustedBy, state.adjustment], ["a", "the provider rate limited us 1 time(s)"]);
+  assert.equal(await rateOf(a, "sms"), 10_000, "other channels are left alone");
+});
+
+test("the same trouble is not punished twice", async () => {
+  const notifier = testNotifier(db, { ...adaptive, rateLimits: { email: { perSecond: 100, burst: 100 } } });
+  notifier.provider.script = [{ rateLimited: 10 }];
+  await notifier.store.enqueue(newNotification());
+  await notifier.worker.tick();
+  await notifier.worker.idle();
+
+  for (let pass = 0; pass < 4; pass += 1) await notifier.worker.tick();
+
+  assert.equal(await rateOf(notifier), 50, "one 429, one cut");
+});
+
+test("a struggling provider has the rate eased and fewer sends kept in flight", async () => {
+  const notifier = testNotifier(db, { ...adaptive, worker: { concurrency: 4, maxAttempts: 10, providerTimeoutMs: 1000 }, rateLimits: { email: { perSecond: 100, burst: 100 } } });
+  notifier.provider.latencyMs = 250; // the test config's target is 100ms
+  for (let i = 0; i < 4; i += 1) await notifier.store.enqueue(newNotification());
+
+  await notifier.worker.tick();
+  await notifier.worker.idle();
+  await notifier.worker.tick();
+
+  assert.equal(await rateOf(notifier), 80);
+  assert.match((await notifier.limiters.email.state()).adjustment ?? "", /^the provider is struggling \(p95 2\d\dms\)$/);
+  assert.equal(notifier.worker.laneStats().email.limit, 3, "down from 4");
+});
+
+test("the in-flight limit is respected: a lane that is full does not claim more", async () => {
+  const notifier = testNotifier(db, { ...adaptive, worker: { concurrency: 4, providerTimeoutMs: 1000 }, rateLimits: { email: { perSecond: 100, burst: 100 } } });
+  notifier.provider.latencyMs = 250;
+  for (let i = 0; i < 12; i += 1) await notifier.store.enqueue(newNotification());
+  await notifier.worker.tick();
+  await notifier.worker.idle();
+  await notifier.worker.tick(); // limit drops to 3, and this pass already claims under it
+  assert.equal(notifier.worker.laneStats().email.in_flight, 3);
+
+  assert.equal(await notifier.worker.tick(), 0, "three out, limit three");
+  assert.ok(notifier.worker.laneStats().email.laneFull >= 1, "and it noted that the limit was what held it back");
+  await notifier.worker.idle();
+});
+
+test("once the provider is healthy again the rate climbs back, step by step, to the ceiling", async () => {
+  const notifier = testNotifier(db, { ...adaptive, worker: { concurrency: 4 }, rateLimits: { email: { perSecond: 40, burst: 3 } } });
+  await notifier.limiters.email.adjust(0, "test", () => ({ rate: 10, reason: "an earlier bad patch" }));
+  for (let i = 0; i < 40; i += 1) await notifier.store.enqueue(newNotification());
+
+  const seen = new Set<number>();
+  for (let pass = 0; pass < 60 && (await rateOf(notifier)) < 40; pass += 1) {
+    await notifier.worker.tick();
+    await notifier.worker.idle();
+    seen.add(await rateOf(notifier));
+    await wait(15);
+  }
+
+  assert.deepEqual([...seen].sort((x, y) => x - y), [10, 20, 30, 40], "a quarter of the ceiling at a time (recoveryFraction 0.25)");
+});
+
+test("a healthy provider with nothing waiting on the rate is left alone", async () => {
+  const notifier = testNotifier(db, { ...adaptive, rateLimits: { email: { perSecond: 100, burst: 100 } } });
+  await notifier.limiters.email.adjust(0, "test", () => ({ rate: 50, reason: "an earlier bad patch" }));
+  for (let i = 0; i < 6; i += 1) await notifier.store.enqueue(newNotification());
+
+  await drain(notifier);
+  await notifier.worker.tick();
+
+  assert.equal(await rateOf(notifier), 50, "plenty of tokens: no evidence that more would be used");
+});
+
+test("after the breaker closes, sending restarts slowly", async () => {
+  const notifier = testNotifier(db, {
+    ...adaptive,
+    worker: { concurrency: 1, maxAttempts: 10 },
+    breaker: { failureThreshold: 1, cooldownMs: 30 },
+    rateLimits: { email: { perSecond: 100, burst: 100 } },
+  });
+  notifier.provider.script = ["refuse"];
+  await notifier.store.enqueue(newNotification());
+  await drain(notifier);
+  assert.equal((await notifier.breakers.email.snapshot()).state, "open");
+
+  await wait(40);
+  await drain(notifier); // the trial succeeds and closes the breaker
+  for (let i = 0; i < 50 && (await rateOf(notifier)) === 100; i += 1) await wait(5); // the slow start is written just after
+
+  assert.equal((await notifier.breakers.email.snapshot()).state, "closed");
+  assert.equal(await rateOf(notifier), 25, "a quarter of the ceiling (slowStartFraction 0.25)");
+  assert.equal((await notifier.limiters.email.state()).adjustment, "slow start after the circuit breaker closed");
+});
+
+test("with adaptive rates off, the rate never moves", async () => {
+  const notifier = testNotifier(db, { rateLimits: { email: { perSecond: 100, burst: 100 } } });
+  notifier.provider.script = [{ rateLimited: 10 }];
+  await notifier.store.enqueue(newNotification());
+
+  await notifier.worker.tick();
+  await notifier.worker.idle();
+  await notifier.worker.tick();
+
+  assert.equal(await rateOf(notifier), 100);
+  assert.equal(notifier.worker.laneStats().email.rateLimited, 1, "it is still measured, just not acted on");
+});
+
 // --- Housekeeping ----------------------------------------------------------------
 
 test("maintain purges old finished notifications, on one instance per interval", async () => {

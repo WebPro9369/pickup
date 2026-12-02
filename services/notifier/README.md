@@ -132,7 +132,54 @@ no side effects and don't use the send allowance.
 | `422` and other 4xx | **permanent** — never will be accepted | `failed` at once, no retry; a bad address is suppressed |
 | timeout, dropped connection | **unknown** | `verifying`. Never retried blind. |
 
+Before the sends of each pass it **tunes** — see "Adaptive sending" below.
+
 **4. Maintain.** Now and then, one instance purges old finished rows.
+
+### Adaptive sending
+
+The configured rate for a channel is a **ceiling**, not a promise. What the provider will actually
+take changes: its limit may be lower than we were told, we may not be its only customer, it may be
+having a bad afternoon. So the workers measure how their sends are going and tune two things per
+channel.
+
+**The shared rate** (all instances, one number in `rate_limits`). Additive increase,
+multiplicative decrease — the scheme TCP uses for the same problem (`decideRate` in
+`src/worker.ts`):
+
+| What the last `ADAPTIVE_WINDOW_MS` looked like | The rate |
+| --- | --- |
+| Rate limited, even once | × 0.7 |
+| Struggling: 30% or more of sends failing or unanswered, or p95 over twice the target | × 0.85 |
+| Healthy (few failures, p95 within target) **and** the rate was holding work back | + 10% of the ceiling |
+| Anything else | unchanged |
+
+It never exceeds the ceiling or drops below a tenth of it. It is raised only on evidence of demand:
+a rate nobody is running into is not worth probing upwards. The result is a sawtooth that hovers
+just under what the provider takes. Pointed at a provider that allowed 2 e-mails a second while
+configured for 4.5, two instances settled around 2 within fifteen seconds.
+
+A rate change is claimed in the database (`limiter.adjust`), at most once per
+`ADAPTIVE_INTERVAL_MS` across all instances, by whichever instance gets there with a reason to
+change it. After cutting the rate an instance forgets its measurements, so the same bad minute is
+not punished twice.
+
+**Each instance's own in-flight limit** (in memory; `decideConcurrency`). The rate limits how often
+sends *start*; this limits how many are *out*. At five a second, a provider answering in 100 ms has
+one send in flight and one answering in 5 s has twenty-five — and piling more onto a provider that
+slow only makes it slower. Slow or failing sends shrink the limit; quick ones grow it back, one at a
+time, when it was what held work back.
+
+**Slow start.** When a channel's circuit breaker closes again, its rate restarts at a quarter of the
+ceiling. One successful trial says the provider is back, not that it is ready for full speed.
+
+This is separate from the immediate reaction to a `429`, which is to block the channel for as long
+as the provider asked (`limiter.penalize`). That stops the bleeding; tuning the rate is what stops
+it happening again a second later.
+
+`GET /stats` shows, per channel, the current rate against its ceiling with who last changed it and
+why, and under `lanes` what this instance has measured (sends, failures, p50, p95) and its
+in-flight limit. `ADAPTIVE_RATES=off` pins everything at the configured values.
 
 ### Fair queuing
 
@@ -205,6 +252,7 @@ on lives:
 | The queue | A delivery must be sent by one instance only. | `store.claim`, `SKIP LOCKED` |
 | The plan | Two receipts for one notification may land on different instances at once. | `store.progress`, row lock on the notification |
 | The rate limits | The provider's limits are for all of us together. A bucket per instance would send at double the rate. | `rate_limits`, one row per channel, `src/rateLimiter.ts` |
+| The current rate | An instance that has been told to slow down must slow everyone down. | the same row; `limiter.adjust`, `limiter.slowStart` |
 | The circuit breakers | One instance must not keep hammering a channel another has given up on, and a recovering channel should get one trial send, not one per instance. | `circuit_breakers`, one row per channel, `src/circuitBreaker.ts` |
 | Housekeeping | Two instances purging at once just get in each other's way. | `maintenance_tasks` |
 
@@ -286,7 +334,7 @@ digest's.
 
 | Endpoint | |
 | --- | --- |
-| `GET /stats` | Notifications by status (as the caller sees them: digests are counted separately, their members individually); per channel, deliveries by status, how many are due and how long the oldest has waited; suppression and webhook counts; the last housekeeping run; this instance's in-flight work; each channel's shared breaker state and rate-limit tokens. |
+| `GET /stats` | Notifications by status (as the caller sees them: digests are counted separately, their members individually); per channel, deliveries by status, how many are due and how long the oldest has waited; suppression and webhook counts; the last housekeeping run; this instance's in-flight work; each channel's shared breaker state, current rate, ceiling and tokens, with who last changed the rate and why; and, under `lanes`, this instance's recent measurements and in-flight limit per channel. |
 | `GET /suppressions?channel=&limit=` | The suppression list, newest first. |
 | `PUT /suppressions` `{ channel, address, reason? }` | Add an address by hand. `201` if added, `200` if it was already there. |
 | `DELETE /suppressions?channel=&address=` | Lift a suppression. `204`, or `404` if it was not listed. |
@@ -337,7 +385,7 @@ Signed `X-Pickup-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256 of "<t>.<raw bo
 | --- | --- |
 | `migrations/*.sql` | Schema, applied in name order by `migrate()` in `src/db.ts`. |
 | `src/store.ts` | Every statement: intake, digests, the plan, fair claiming, settling, verification, suppressions, dead letters, housekeeping, the webhook outbox, stats. The largest file by far; its section comments are the map. |
-| `src/worker.ts` | The release / escalate / verify / send / maintain loop. |
+| `src/worker.ts` | The release / escalate / verify / send / maintain loop, and the measuring and tuning that sets its pace: `SendWindow`, `decideRate`, `decideConcurrency`. |
 | `src/channels.ts`, `src/templates.ts` | What a channel is, where a recipient can be reached, and what each channel's content - and a digest's - looks like. |
 | `src/provider.ts` | The provider's interface, the HTTP client, and the classification of its failures. |
 | `src/rateLimiter.ts`, `src/circuitBreaker.ts` | The state shared between instances, per channel. |
@@ -359,6 +407,8 @@ Signed `X-Pickup-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256 of "<t>.<raw bo
 [13:42:12] INFO: notification 5c1e…: email has not delivered in time, also trying push
 [13:42:13] INFO: receipt: msg_4f… delivered
 [13:42:30] WARN: sms circuit breaker closed -> open: all instances pause sms sending for 10000ms
+[13:43:02] WARN: email rate lowered from 4.5/s to 3.15/s for every instance: the provider rate limited us 3 time(s)
+[13:43:17] WARN: email rate raised from 1.54/s to 1.99/s for every instance: healthy (p95 297ms) with work waiting on the rate limit
 ```
 
 `LOG_LEVEL=debug` adds the quiet ones, `LOG_FORMAT=json` prints every structured field as JSON, and
@@ -390,5 +440,9 @@ Signed `X-Pickup-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256 of "<t>.<raw bo
 - **Webhooks to Rails can be abandoned.** After `WEBHOOK_MAX_ATTEMPTS` Rails is never told, unless it
   asks `GET /notifications/:id`.
 - **Suppressions never expire** and are per address, not per user. Someone has to lift them.
+- **Tuning is coarse.** One instance's measurements decide the rate for all of them; the thresholds
+  are fixed numbers, not learned; and the rate only recovers while there is work pressing on it, so
+  after a quiet spell it is still wherever the last bad patch left it. The in-flight limit is per
+  instance and forgotten on restart.
 - **Every send costs a few extra queries** for the shared limiter and breaker and the suppression
   check. Fine at a few messages a second; at thousands it would need rethinking.

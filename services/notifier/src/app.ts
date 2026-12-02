@@ -166,12 +166,24 @@ export function buildNotifier(config: Config, pool: pg.Pool, overrides: Notifier
           closed: "back to normal",
         }[state];
         app.log.warn({ channel, state, previous }, `${channel} circuit breaker ${previous} -> ${state}: ${explanation}`);
+
+        // One successful trial says the provider is back, not that it is ready for full
+        // speed. Restart the rate low; the workers' tuning raises it as it proves healthy.
+        if (state === "closed" && config.adaptive.enabled) {
+          void limiters[channel]
+            .slowStart(config.adaptive.slowStartFraction, config.instance, "slow start after the circuit breaker closed")
+            .then((change) => {
+              if (change) app.log.warn({ channel, ...change }, `${channel} rate restarts at ${change.rate.toFixed(2)}/s (was ${change.previous.toFixed(2)}/s): ${change.reason}`);
+            })
+            .catch((error: unknown) => app.log.error({ channel, err: error }, `could not slow-start ${channel}: ${(error as Error).message}`));
+        }
       })
   );
   const dispatcher = new WebhookDispatcher({ config: config.webhook, store, log: app.log, fetch: overrides.fetch, random: overrides.random });
   const worker = new DeliveryWorker({
     id: config.instance,
     config: config.worker,
+    adaptive: config.adaptive,
     maintenance: config.maintenance,
     store,
     provider,
@@ -264,17 +276,35 @@ export function buildNotifier(config: Config, pool: pg.Pool, overrides: Notifier
 
   // Queue depth and the state of the things that throttle it. The breakers and
   // rate limits are shared, so every instance reports the same values for them.
+  // The `lanes` are this instance's own view: what it has measured on each channel
+  // lately and the in-flight limit it has set itself.
   app.get("/stats", async () => {
     const throttles = await Promise.all(
-      CHANNELS.map(async (channel) => [
-        channel,
-        { breaker: await breakers[channel].snapshot(), rate_limit: { ...config.rateLimits[channel], available: await limiters[channel].available() } },
-      ])
+      CHANNELS.map(async (channel) => {
+        const rate = await limiters[channel].state();
+        return [
+          channel,
+          {
+            breaker: await breakers[channel].snapshot(),
+            rate_limit: {
+              // perSecond is what applies right now; ceiling is the configured maximum it is tuned beneath.
+              perSecond: rate.rate,
+              ceiling: rate.ceiling,
+              burst: config.rateLimits[channel].burst,
+              available: await limiters[channel].available(),
+              adjusted_at: rate.adjustedAt?.toISOString() ?? null,
+              adjusted_by: rate.adjustedBy,
+              adjustment: rate.adjustment,
+            },
+          },
+        ];
+      })
     );
     return {
       instance: config.instance,
       queue: await store.stats(),
-      worker: { in_flight: worker.active, concurrency: config.worker.concurrency },
+      worker: { in_flight: worker.active, concurrency: config.worker.concurrency, adaptive: config.adaptive.enabled },
+      lanes: worker.laneStats(),
       throttles: Object.fromEntries(throttles),
     };
   });

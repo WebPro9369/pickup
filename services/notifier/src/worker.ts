@@ -4,13 +4,14 @@ import type { FastifyBaseLogger } from "fastify";
 import { backoffDelay } from "./backoff.ts";
 import { CHANNELS, type Channel } from "./channels.ts";
 import type { SharedCircuitBreaker } from "./circuitBreaker.ts";
-import type { MaintenanceConfig, WorkerConfig } from "./config.ts";
-import { ProviderError, type Provider, type ProviderMessage } from "./provider.ts";
-import type { SharedRateLimiter } from "./rateLimiter.ts";
+import type { AdaptiveConfig, MaintenanceConfig, WorkerConfig } from "./config.ts";
+import { ProviderError, type FailureKind, type Provider, type ProviderMessage } from "./provider.ts";
+import type { RateDecision, SharedRateLimiter } from "./rateLimiter.ts";
 import type { Delivery, NotificationStore, Verification } from "./store.ts";
 
 export interface WorkerDeps {
   config: WorkerConfig;
+  adaptive: AdaptiveConfig;
   maintenance: MaintenanceConfig;
   store: NotificationStore;
   provider: Provider;
@@ -24,6 +25,197 @@ export interface WorkerDeps {
   random?: () => number;
   /** Stable name for this instance, used in leases and logs. */
   id?: string;
+}
+
+// --- Measuring ---------------------------------------------------------------------
+
+/** How a send ended, as far as tuning is concerned. */
+export type SendOutcome = "accepted" | FailureKind;
+
+/** What a channel has looked like from this instance over the last little while. */
+export interface WindowStats {
+  /** Sends that ended within the window. */
+  sends: number;
+  accepted: number;
+  /** Sends the provider turned away with "too many requests". */
+  rateLimited: number;
+  /** Sends that failed temporarily or got no answer - the kinds that say the provider is unwell. */
+  troubled: number;
+  /** troubled / sends, or 0 when there were none. */
+  errorRatio: number;
+  /** Median and 95th-percentile time the provider took to answer (or to time out), in ms. 0 with no sends. */
+  p50Ms: number;
+  p95Ms: number;
+  /** Passes in which the shared rate limit granted fewer tokens than this channel had work for. */
+  starved: number;
+  /** Passes in which this instance's own in-flight limit for the channel was what held it back. */
+  laneFull: number;
+}
+
+interface Sample {
+  at: number;
+  ms: number;
+  outcome: SendOutcome;
+}
+
+const MAX_SAMPLES = 2000;
+
+/**
+ * A sliding window over one channel's recent sends, as seen by this instance.
+ * It is the only input the tuning below has: nothing here talks to the
+ * database or the provider, and nothing is shared between instances.
+ */
+export class SendWindow {
+  private samples: Sample[] = [];
+  private starvedAt: number[] = [];
+  private laneFullAt: number[] = [];
+  private readonly windowMs: number;
+  private readonly now: () => number;
+
+  constructor(windowMs: number, now: () => number = () => performance.now()) {
+    this.windowMs = windowMs;
+    this.now = now;
+  }
+
+  /** Records how one send ended and how long the provider took over it. */
+  record(outcome: SendOutcome, ms: number): void {
+    this.samples.push({ at: this.now(), ms, outcome });
+    if (this.samples.length > MAX_SAMPLES) this.samples.splice(0, this.samples.length - MAX_SAMPLES);
+  }
+
+  /** Notes that the rate limit left work waiting: there was demand for a higher rate. */
+  noteStarved(): void {
+    this.starvedAt.push(this.now());
+  }
+
+  /** Notes that this instance's own in-flight limit left work waiting. */
+  noteLaneFull(): void {
+    this.laneFullAt.push(this.now());
+  }
+
+  /**
+   * Forgets what has been seen. Called after the rate has been cut on the
+   * strength of it: the same bad minute must not be punished twice.
+   */
+  clear(): void {
+    this.samples = [];
+    this.starvedAt = [];
+    this.laneFullAt = [];
+  }
+
+  stats(): WindowStats {
+    const since = this.now() - this.windowMs;
+    this.samples = this.samples.filter((sample) => sample.at >= since);
+    this.starvedAt = this.starvedAt.filter((at) => at >= since);
+    this.laneFullAt = this.laneFullAt.filter((at) => at >= since);
+
+    const count = (...outcomes: SendOutcome[]) => this.samples.filter((sample) => outcomes.includes(sample.outcome)).length;
+    const sends = this.samples.length;
+    const troubled = count("temporary", "unknown");
+    const times = this.samples.map((sample) => sample.ms).sort((a, b) => a - b);
+
+    return {
+      sends,
+      accepted: count("accepted"),
+      rateLimited: count("rate_limited"),
+      troubled,
+      errorRatio: sends === 0 ? 0 : troubled / sends,
+      p50Ms: percentile(times, 0.5),
+      p95Ms: percentile(times, 0.95),
+      starved: this.starvedAt.length,
+      laneFull: this.laneFullAt.length,
+    };
+  }
+}
+
+/** The value below which `fraction` of the sorted values fall (nearest rank). 0 for an empty list. */
+export function percentile(sorted: number[], fraction: number): number {
+  if (sorted.length === 0) return 0;
+  const rank = Math.ceil(fraction * sorted.length);
+  return Math.round(sorted[Math.min(Math.max(rank, 1), sorted.length) - 1]!);
+}
+
+// --- Tuning ------------------------------------------------------------------------
+
+const round = (rate: number) => Math.round(rate * 100) / 100;
+
+/**
+ * What the shared sending rate for a channel should become, given how its
+ * recent sends went. Returns null to leave it alone.
+ *
+ * This is additive increase, multiplicative decrease - the scheme TCP uses for
+ * the same problem: back off sharply and at once when told to, creep back up
+ * while all is well, and the rate hovers just under what the other side takes.
+ *
+ *   rate limited (even once)          -> x backoffFactor
+ *   struggling (failures, or slow)    -> x easeFactor
+ *   healthy AND the rate was limiting -> + recoveryFraction of the ceiling
+ *   otherwise                         -> no change
+ *
+ * It never goes above the ceiling (the configured rate) or below
+ * minRateFraction of it. Raising needs evidence of demand (`starved`): a rate
+ * nobody is running into is not worth probing upwards.
+ */
+export function decideRate(current: number, ceiling: number, stats: WindowStats, config: AdaptiveConfig): RateDecision | null {
+  if (!config.enabled) return null;
+  const floor = ceiling * config.minRateFraction;
+  const changed = (rate: number, reason: string): RateDecision | null => {
+    const next = round(Math.min(Math.max(rate, floor), ceiling));
+    return Math.abs(next - current) < 0.01 ? null : { rate: next, reason };
+  };
+
+  if (stats.rateLimited > 0) {
+    return changed(current * config.backoffFactor, `the provider rate limited us ${stats.rateLimited} time(s)`);
+  }
+  if (stats.sends < config.minSamples) return null;
+
+  const failing = stats.errorRatio >= config.errorThreshold;
+  const slow = stats.p95Ms > config.targetLatencyMs * 2;
+  if (failing || slow) {
+    const symptoms = [failing ? `${Math.round(stats.errorRatio * 100)}% of sends failing` : null, slow ? `p95 ${stats.p95Ms}ms` : null].filter(Boolean).join(", ");
+    return changed(current * config.easeFactor, `the provider is struggling (${symptoms})`);
+  }
+
+  const healthy = stats.errorRatio < config.errorThreshold / 2 && stats.p95Ms <= config.targetLatencyMs;
+  if (healthy && stats.starved > 0 && current < ceiling) {
+    return changed(current + ceiling * config.recoveryFraction, `healthy (p95 ${stats.p95Ms}ms) with work waiting on the rate limit`);
+  }
+  return null;
+}
+
+/**
+ * How many sends this instance should have in flight on a channel at once.
+ *
+ * The rate limits how often sends START; this limits how many are OUT. They
+ * are different things: at five a second, a provider answering in 100ms has
+ * one send in flight and one answering in 5s has twenty-five - and piling more
+ * onto a provider that slow only makes it slower. So when answers are slow or
+ * failing the limit shrinks, and it grows back, one at a time, when answers are
+ * quick and the limit was what held work back.
+ */
+export function decideConcurrency(current: number, max: number, stats: WindowStats, config: AdaptiveConfig): number {
+  if (!config.enabled || stats.sends < config.minSamples) return current;
+
+  if (stats.p95Ms > config.targetLatencyMs * 2 || stats.errorRatio >= config.errorThreshold) {
+    return Math.max(1, Math.min(current - 1, Math.floor(current * 0.75)));
+  }
+  if (stats.p95Ms <= config.targetLatencyMs && stats.laneFull > 0) return Math.min(max, current + 1);
+  return current;
+}
+
+/** One channel as this instance sees it: what it has measured, and the limits it has set itself. */
+interface Lane {
+  window: SendWindow;
+  /** Sends this instance has out on the channel right now. */
+  inFlight: number;
+  /** The most it allows itself. Starts at the worker's concurrency and is tuned from there. */
+  limit: number;
+  tunedAt: number;
+}
+
+export interface LaneStats extends WindowStats {
+  in_flight: number;
+  limit: number;
 }
 
 // How many overdue fallbacks, and how many digest buckets, one pass deals with.
@@ -68,6 +260,11 @@ const MAINTENANCE_CHECK_MS = 30_000;
  *     The channels take turns going first, so a channel with a long queue
  *     cannot use up every free slot before the others are looked at.
  *
+ *     Before the sends of a pass, TUNE: from how the sends on each channel have
+ *     been going, the shared sending rate is lowered or raised (`decideRate`),
+ *     and so is this instance's own limit on sends in flight
+ *     (`decideConcurrency`).
+ *
  *  4. MAINTAIN. Every so often, one instance purges old finished rows.
  *
  * The loop sleeps until something could have changed: a new notification
@@ -86,6 +283,7 @@ export class DeliveryWorker {
   private retryInMs: number | null = null;
   /** Which channel gets first call on the free slots in the next pass. */
   private firstChannel = 0;
+  private readonly lanes: Record<Channel, Lane>;
   private maintenanceCheckedAt = 0;
   private housekeeping: Promise<void> | null = null;
   private loop: Promise<void> | null = null;
@@ -93,6 +291,9 @@ export class DeliveryWorker {
   constructor(deps: WorkerDeps) {
     this.deps = deps;
     this.id = deps.id ?? `worker-${randomUUID().slice(0, 8)}`;
+    this.lanes = Object.fromEntries(
+      CHANNELS.map((channel) => [channel, { window: new SendWindow(deps.adaptive.windowMs), inFlight: 0, limit: deps.config.concurrency, tunedAt: 0 }])
+    ) as Record<Channel, Lane>;
   }
 
   start(): void {
@@ -118,6 +319,16 @@ export class DeliveryWorker {
     return this.inFlight.size;
   }
 
+  /** Per channel: what this instance has measured lately, and the in-flight limit it is working to. For /stats. */
+  laneStats(): Record<Channel, LaneStats> {
+    return Object.fromEntries(
+      CHANNELS.map((channel) => {
+        const lane = this.lanes[channel];
+        return [channel, { ...lane.window.stats(), in_flight: lane.inFlight, limit: lane.limit }];
+      })
+    ) as Record<Channel, LaneStats>;
+  }
+
   /**
    * One pass: release digests, escalate, verify, send. Returns how many things were picked up.
    * The loop calls this; tests call it directly, then `idle()`.
@@ -127,6 +338,8 @@ export class DeliveryWorker {
     this.retryInMs = null;
 
     const escalated = (await this.releaseDigests()) + (await this.escalate());
+    // Before anything is sent: this pass should already run at the speed the last one earned.
+    await this.tune();
 
     let free = config.concurrency - this.inFlight.size;
     if (free <= 0) return escalated;
@@ -151,6 +364,46 @@ export class DeliveryWorker {
     }
 
     return escalated + verifications.length + claimed;
+  }
+
+  // --- Tuning ----------------------------------------------------------------------
+
+  /**
+   * Adjusts each channel's shared rate and this instance's in-flight limit, at
+   * most once per `adaptive.intervalMs` per channel. Trouble here must never
+   * stop the queue, so failures are logged and forgotten.
+   */
+  private async tune(): Promise<void> {
+    const { adaptive, config, log } = this.deps;
+    if (!adaptive.enabled) return;
+
+    const now = performance.now();
+    for (const channel of CHANNELS) {
+      const lane = this.lanes[channel];
+      if (lane.tunedAt !== 0 && now - lane.tunedAt < adaptive.intervalMs) continue;
+      lane.tunedAt = now;
+
+      const stats = lane.window.stats();
+      if (stats.sends === 0 && stats.rateLimited === 0) continue;
+
+      const limit = decideConcurrency(lane.limit, config.concurrency, stats, adaptive);
+      if (limit !== lane.limit) {
+        log.info({ channel, limit, previous: lane.limit, p95Ms: stats.p95Ms }, `${channel}: at most ${limit} in flight on this instance now (was ${lane.limit}; p95 ${stats.p95Ms}ms)`);
+        lane.limit = limit;
+      }
+
+      try {
+        const limiter = this.deps.limiters[channel];
+        const change = await limiter.adjust(adaptive.intervalMs, this.id, (current) => decideRate(current, limiter.ceiling, stats, adaptive));
+        if (!change) continue;
+
+        const direction = change.rate < change.previous ? "lowered" : "raised";
+        log.warn({ channel, ...change }, `${channel} rate ${direction} from ${round(change.previous)}/s to ${round(change.rate)}/s for every instance: ${change.reason}`);
+        if (change.rate < change.previous) lane.window.clear();
+      } catch (error) {
+        log.error({ channel, err: error }, `could not tune the ${channel} rate: ${(error as Error).message}`);
+      }
+    }
   }
 
   /** Resolves when nothing is in flight. */
@@ -271,6 +524,13 @@ export class DeliveryWorker {
     const { config, store } = this.deps;
     const breaker = this.deps.breakers[channel];
     const limiter = this.deps.limiters[channel];
+    const lane = this.lanes[channel];
+
+    // This instance's own ceiling on sends in flight for the channel.
+    const room = lane.limit - lane.inFlight;
+    if (room < wanted) lane.window.noteLaneFull();
+    wanted = Math.min(wanted, room);
+    if (wanted <= 0) return 0;
 
     const permit = await breaker.permits(wanted, this.id);
     if (permit.permits === 0) {
@@ -281,7 +541,10 @@ export class DeliveryWorker {
     let batch: Delivery[] = [];
     try {
       const grant = await limiter.acquire(permit.permits);
-      if (grant.granted < permit.permits) this.holdBack(grant.retryInMs);
+      if (grant.granted < permit.permits) {
+        this.holdBack(grant.retryInMs);
+        lane.window.noteStarved();
+      }
 
       batch = await store.claim(this.id, channel, grant.granted, config.leaseMs);
       // Another instance may have claimed the rows we were counting on.
@@ -292,7 +555,10 @@ export class DeliveryWorker {
       if (permit.trial && batch.length === 0) await breaker.abandonTrial(this.id).catch(() => {});
     }
 
-    for (const delivery of batch) this.track(delivery.id, this.deliver(delivery));
+    for (const delivery of batch) {
+      lane.inFlight += 1;
+      this.track(delivery.id, this.deliver(delivery).finally(() => (lane.inFlight -= 1)));
+    }
     return batch.length;
   }
 
@@ -324,6 +590,7 @@ export class DeliveryWorker {
       return this.sendFailed(delivery, error, elapsed());
     }
 
+    this.lanes[channel].window.record("accepted", elapsed());
     await breaker.success(this.id);
     if (await store.markSent(id, this.id, messageId, config.receiptTimeoutMs)) {
       this.deps.onEvent?.();
@@ -342,6 +609,7 @@ export class DeliveryWorker {
     const what = describe(delivery);
     const fields = { id, notificationId: delivery.notification_id, channel, to: delivery.address, attempt: attempts, ms: elapsedMs };
     const failure = error instanceof ProviderError ? error : new ProviderError("unknown", (error as Error).message);
+    this.lanes[channel].window.record(failure.kind, elapsedMs);
 
     switch (failure.kind) {
       case "rate_limited": {

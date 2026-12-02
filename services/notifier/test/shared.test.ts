@@ -97,6 +97,78 @@ test("rate limiter: a refused acquire leaves the bucket exactly as it was", asyn
   assert.deepEqual((await db.pool.query("SELECT tokens, refilled_at FROM rate_limits")).rows[0], before);
 });
 
+test("rate limiter: the rate starts at the ceiling and can be adjusted, for every instance", async () => {
+  const [a, b] = [limiter({ perSecond: 10, burst: 5 }), limiter({ perSecond: 10, burst: 5 })];
+  const before = await a.state();
+  assert.deepEqual([before.rate, before.ceiling, before.adjustedAt, before.adjustment], [10, 10, null, null]);
+
+  const change = await a.adjust(0, "instance-a", (current) => ({ rate: current * 0.5, reason: "the provider rate limited us" }));
+
+  assert.deepEqual(change, { previous: 10, rate: 5, reason: "the provider rate limited us" });
+  const seenByB = await b.state();
+  assert.deepEqual([seenByB.rate, seenByB.adjustedBy, seenByB.adjustment], [5, "instance-a", "the provider rate limited us"]);
+  assert.ok(seenByB.adjustedAt instanceof Date);
+});
+
+test("rate limiter: a lowered rate really does slow the refill", async () => {
+  const bucket = limiter({ perSecond: 200, burst: 1 });
+  await bucket.adjust(0, "a", () => ({ rate: 20, reason: "test" }));
+  await bucket.acquire(1);
+
+  const refused = await bucket.acquire(1);
+  assert.equal(refused.granted, 0);
+  assert.ok(refused.retryInMs > 30 && refused.retryInMs <= 50, `at 20/s the next token is ~50ms away, not 5ms (got ${refused.retryInMs}ms)`);
+});
+
+test("rate limiter: changing the rate does not re-price time that has already passed", async () => {
+  const bucket = limiter({ perSecond: 100, burst: 10 });
+  await bucket.acquire(10);
+  await wait(50); // ~5 tokens earned at 100/s
+
+  await bucket.adjust(0, "a", () => ({ rate: 1, reason: "test" }));
+
+  const available = await bucket.available();
+  assert.ok(available >= 4 && available <= 8, `the tokens earned at the old rate are kept (got ${available})`);
+});
+
+test("rate limiter: the rate is adjusted at most once per interval, across instances", async () => {
+  const [a, b] = [limiter({ perSecond: 10, burst: 5 }), limiter({ perSecond: 10, burst: 5 })];
+  const halve = (current: number) => ({ rate: current / 2, reason: "test" });
+
+  const changes = await Promise.all([a.adjust(60_000, "a", halve), b.adjust(60_000, "b", halve), a.adjust(60_000, "a", halve)]);
+
+  assert.equal(changes.filter(Boolean).length, 1, "one of them got to decide");
+  assert.equal((await a.state()).rate, 5, "halved once, not three times");
+  assert.equal(await b.adjust(60_000, "b", halve), null, "and not again within the interval");
+});
+
+test("rate limiter: a decision to leave the rate alone does not use up the turn", async () => {
+  const [a, b] = [limiter({ perSecond: 10, burst: 5 }), limiter({ perSecond: 10, burst: 5 })];
+
+  assert.equal(await a.adjust(60_000, "a", () => null), null);
+  assert.equal(await a.adjust(60_000, "a", (current) => ({ rate: current, reason: "no change" })), null);
+
+  assert.ok(await b.adjust(60_000, "b", (current) => ({ rate: current - 1, reason: "b saw trouble" })), "another instance can still act");
+});
+
+test("rate limiter: an adjustment cannot push the rate above the ceiling", async () => {
+  const bucket = limiter({ perSecond: 10, burst: 5 });
+  await bucket.adjust(0, "a", () => ({ rate: 4, reason: "down" }));
+
+  const change = await bucket.adjust(0, "a", () => ({ rate: 99, reason: "up" }));
+
+  assert.equal(change?.rate, 10);
+  assert.equal((await bucket.state()).rate, 10);
+});
+
+test("rate limiter: slow start drops the rate to a fraction of the ceiling, and never raises it", async () => {
+  const bucket = limiter({ perSecond: 20, burst: 5 });
+
+  assert.deepEqual(await bucket.slowStart(0.25, "a", "breaker closed"), { previous: 20, rate: 5, reason: "breaker closed" });
+  assert.equal(await bucket.slowStart(0.5, "a", "breaker closed"), null, "already below that");
+  assert.equal((await bucket.state()).rate, 5);
+});
+
 // --- Circuit breaker ---------------------------------------------------------
 
 function breakers(options = { failureThreshold: 3, cooldownMs: 60, trialTimeoutMs: 5000 }) {

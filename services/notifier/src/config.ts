@@ -56,8 +56,37 @@ export interface MaintenanceConfig {
   intervalMs: number;
 }
 
+/**
+ * How the workers tune their own speed to what the provider can take.
+ * Two knobs are turned, per channel: the shared sending rate (all instances,
+ * in Postgres) and this instance's own limit on sends in flight.
+ */
+export interface AdaptiveConfig {
+  enabled: boolean;
+  /** How often a channel's rate may be changed, across all instances. */
+  intervalMs: number;
+  /** How far back the measurements a decision is based on go. */
+  windowMs: number;
+  /** No decision is taken on fewer sends than this (429s excepted: one is enough). */
+  minSamples: number;
+  /** The 95th-percentile send time we are content with. Twice this counts as struggling. */
+  targetLatencyMs: number;
+  /** Share of sends failing (temporarily, or without an answer) that counts as struggling. */
+  errorThreshold: number;
+  /** The rate is multiplied by this when the provider rate limits us. */
+  backoffFactor: number;
+  /** ...and by this when it is merely struggling. */
+  easeFactor: number;
+  /** When healthy and held back by the rate, it is raised by this share of the ceiling. */
+  recoveryFraction: number;
+  /** The rate never goes below this share of the ceiling. */
+  minRateFraction: number;
+  /** After a circuit breaker closes again, the rate restarts from this share of the ceiling. */
+  slowStartFraction: number;
+}
+
 export interface RateLimitConfig {
-  /** Sends per second the provider lets us make, averaged - across every notifier instance. */
+  /** Sends per second the provider lets us make, averaged - across every notifier instance. This is the ceiling; see AdaptiveConfig. */
   perSecond: number;
   /** How many sends may go out back to back before the average applies. */
   burst: number;
@@ -94,6 +123,7 @@ export interface Config {
   worker: WorkerConfig;
   /** One allowance per channel: the provider limits e-mail, push and SMS separately. */
   rateLimits: Record<Channel, RateLimitConfig>;
+  adaptive: AdaptiveConfig;
   /** Thresholds for the circuit breakers. Each channel has its own breaker; a broken SMS gateway says nothing about e-mail. */
   breaker: BreakerConfig;
   maintenance: MaintenanceConfig;
@@ -149,6 +179,19 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       failureThreshold: number(env.BREAKER_FAILURE_THRESHOLD, 5),
       cooldownMs: number(env.BREAKER_COOLDOWN_MS, 10_000),
       trialTimeoutMs: number(env.BREAKER_TRIAL_TIMEOUT_MS, 15_000),
+    },
+    adaptive: {
+      enabled: env.ADAPTIVE_RATES !== "off",
+      intervalMs: number(env.ADAPTIVE_INTERVAL_MS, 5000),
+      windowMs: number(env.ADAPTIVE_WINDOW_MS, 30_000),
+      minSamples: number(env.ADAPTIVE_MIN_SAMPLES, 5),
+      targetLatencyMs: number(env.ADAPTIVE_TARGET_LATENCY_MS, 800),
+      errorThreshold: number(env.ADAPTIVE_ERROR_THRESHOLD, 0.3),
+      backoffFactor: number(env.ADAPTIVE_BACKOFF_FACTOR, 0.7),
+      easeFactor: number(env.ADAPTIVE_EASE_FACTOR, 0.85),
+      recoveryFraction: number(env.ADAPTIVE_RECOVERY_FRACTION, 0.1),
+      minRateFraction: number(env.ADAPTIVE_MIN_RATE_FRACTION, 0.1),
+      slowStartFraction: number(env.ADAPTIVE_SLOW_START_FRACTION, 0.25),
     },
     maintenance: {
       retentionMs: number(env.RETENTION_DAYS, 14) * 24 * 60 * 60 * 1000,

@@ -186,6 +186,21 @@ test("stats expose the queue per channel and each channel's shared breaker and r
   assert.equal(stats.worker.in_flight, 0);
 });
 
+test("stats show each channel's current rate against its ceiling, and what this instance has measured", async () => {
+  await post(requestBody);
+  await drain(notifier);
+  await notifier.limiters.email.adjust(0, "notifier-test", () => ({ rate: 2500, reason: "the provider rate limited us 1 time(s)" }));
+
+  const stats = (await get("/stats")).json();
+
+  const rate = stats.throttles.email.rate_limit;
+  assert.deepEqual([rate.perSecond, rate.ceiling, rate.adjusted_by, rate.adjustment], [2500, 10_000, "notifier-test", "the provider rate limited us 1 time(s)"]);
+  assert.ok(rate.adjusted_at);
+  assert.deepEqual([stats.throttles.sms.rate_limit.perSecond, stats.throttles.sms.rate_limit.adjustment], [10_000, null]);
+  assert.deepEqual([stats.lanes.email.sends, stats.lanes.email.accepted, stats.lanes.email.in_flight, stats.lanes.email.limit], [1, 1, 0, 4]);
+  assert.equal(stats.worker.adaptive, false);
+});
+
 test("health needs no token and checks the database", async () => {
   const response = await notifier.app.inject({ url: "/health" });
 
