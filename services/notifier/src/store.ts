@@ -1,7 +1,7 @@
 import type pg from "pg";
 import { CHANNELS, normalizeAddress, type Channel, type Recipient } from "./channels.ts";
 import { transaction, type Queryable } from "./db.ts";
-import type { Composed } from "./templates.ts";
+import { DIGEST_TEMPLATE, type Composed, type DigestItem } from "./templates.ts";
 
 export type { Recipient } from "./channels.ts";
 
@@ -10,13 +10,17 @@ export type { Recipient } from "./channels.ts";
 /**
  * How a notification stands overall.
  *
+ *   held         waiting for its digest window to close; nothing has been tried yet
  *   pending      still trying
  *   delivered    some channel got through                                   (final)
  *   unconfirmed  a provider took it but delivery was never confirmed;
  *                closed, though a late receipt can still make it delivered
  *   failed       no channel got through - a "dead letter"                  (final, until replayed)
+ *
+ * A notification that was merged into a digest (`merged_into`) has no deliveries
+ * of its own: its status is a copy of the digest's.
  */
-export type NotificationStatus = "pending" | "delivered" | "unconfirmed" | "failed";
+export type NotificationStatus = "held" | "pending" | "delivered" | "unconfirmed" | "failed";
 
 /**
  * How one channel's attempt stands.
@@ -58,6 +62,12 @@ export interface Notification {
   status: NotificationStatus;
   delivered_via: Channel | null;
   last_error: string | null;
+  /** "<user id>:<caller's key>". Held notifications with the same value are digested together. */
+  digest_key: string | null;
+  /** While held: when this notification's window closes. */
+  release_at: Date | null;
+  /** For a member of a digest: the digest notification that carries it. */
+  merged_into: string | null;
   created_at: Date;
   updated_at: Date;
   sent_at: Date | null;
@@ -101,8 +111,20 @@ export interface Verification extends Delivery {
 }
 
 export interface NotificationDetails extends Notification {
-  /** Every delivery of the current run, in the order the channels were started. */
+  /**
+   * Every delivery of the current run, in the order the channels were started.
+   * For a member of a digest these are the digest's deliveries.
+   */
   deliveries: Delivery[];
+}
+
+/** What became of one digest bucket when its window closed. */
+export interface ReleasedBucket {
+  key: string;
+  /** How many notifications were in it. */
+  size: number;
+  /** The digest created to carry them, or null when a lone notification was released as itself. */
+  digestId: string | null;
 }
 
 export interface NewNotification {
@@ -116,6 +138,11 @@ export interface NewNotification {
   fallbackAfterMs?: number | null;
   /** Deliveries of different groups take turns; see `claim`. */
   group?: string | null;
+  /**
+   * Hold this notification for up to `windowMs` and send it together with any
+   * others for the same recipient that carry the same `key`.
+   */
+  digest?: { key: string; windowMs: number } | null;
 }
 
 export interface WebhookEvent {
@@ -156,7 +183,10 @@ export interface PurgeResult {
 }
 
 export interface QueueStats {
+  /** What callers asked for, by status. Digests themselves are not counted: their members are. */
   notifications: Record<NotificationStatus, number>;
+  /** How many digests have been created (and not yet purged). */
+  digests: number;
   /** Per channel: how many deliveries are in each status, how many are due now, and how long the oldest has waited. */
   channels: Record<Channel, { due: number; oldest_due_seconds: number } & Partial<Record<DeliveryStatus, number>>>;
   suppressions: number;
@@ -172,7 +202,7 @@ const ms = (value: number) => `${Math.max(Math.round(value), 0)} milliseconds`;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /**
- * All SQL lives here. Six rules hold throughout:
+ * All SQL lives here. Seven rules hold throughout:
  *
  *  1. Time comes from Postgres (`now()`), never from this process, so several
  *     instances with slightly different clocks still agree on what is due.
@@ -193,6 +223,10 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
  *  6. Only deliveries of the notification's current `run` count. A replay
  *     starts a new run; what stragglers of an old run do is recorded on them
  *     and otherwise ignored.
+ *  7. A digest stands for its members. It has the deliveries; they have the
+ *     caller's references. Whatever is reported about a digest is reported
+ *     once per member instead, and each member's status is kept a copy of
+ *     the digest's (`recordEvent`).
  */
 export class NotificationStore {
   private readonly pool: pg.Pool;
@@ -205,20 +239,122 @@ export class NotificationStore {
 
   // --- Intake ------------------------------------------------------------------
 
-  /** Stores a notification and starts the first channel of its plan. */
+  /**
+   * Stores a notification. Normally the first channel of its plan starts at
+   * once; with `digest` it is held instead, until `releaseDigests` decides
+   * whether it goes out alone or as part of a digest.
+   */
   enqueue(input: NewNotification): Promise<NotificationDetails> {
     const plan = input.channels?.length ? input.channels : (["email"] satisfies Channel[]);
+    const digest = input.digest ?? null;
 
     return transaction(this.pool, async (client) => {
       const { rows } = await client.query<Notification>(
-        `INSERT INTO notifications (reference, recipient, template, data, group_key, plan, fallback_after_ms, step)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, -1)
+        `INSERT INTO notifications (reference, recipient, template, data, group_key, plan, fallback_after_ms, step,
+                                    status, digest_key, release_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, -1,
+                 CASE WHEN $8::text IS NULL THEN 'pending' ELSE 'held' END, $8,
+                 CASE WHEN $8::text IS NULL THEN NULL ELSE now() + $9::interval END)
          RETURNING *`,
-        [input.reference ?? null, input.recipient, input.template, input.data, input.group ?? null, JSON.stringify(plan), input.fallbackAfterMs ?? null]
+        [
+          input.reference ?? null,
+          input.recipient,
+          input.template,
+          input.data,
+          input.group ?? null,
+          JSON.stringify(plan),
+          input.fallbackAfterMs ?? null,
+          // Buckets are per recipient: nobody's digest contains someone else's news.
+          digest ? `${input.recipient.user_id}:${digest.key}` : null,
+          ms(digest?.windowMs ?? 0),
+        ]
       );
-      await this.startNextChannel(client, rows[0]!);
+      if (!digest) await this.startNextChannel(client, rows[0]!);
       return (await this.details(client, rows[0]!.id))!;
     });
+  }
+
+  // --- Digests -------------------------------------------------------------------
+
+  /**
+   * Closes the digest buckets that are due: those whose oldest notification
+   * has been held for its full window, and those that have filled up
+   * (`maxItems`), whichever comes first.
+   *
+   * A bucket holding one notification releases it as it is. A bucket holding
+   * several becomes one digest: a new notification to the same recipient, with
+   * the plan and group of the oldest member and the items of all of them, which
+   * then goes through the queue like any other. Its members are marked as
+   * merged into it and from then on mirror it (rule 7).
+   *
+   * A notification that arrives while its bucket is being closed starts a new
+   * bucket; a digest never changes after it has been created.
+   */
+  async releaseDigests(limit: number, maxItems: number): Promise<ReleasedBucket[]> {
+    const { rows: due } = await this.pool.query<{ digest_key: string }>(
+      `SELECT digest_key
+         FROM notifications
+        WHERE status = 'held'
+        GROUP BY digest_key
+       HAVING min(release_at) <= now() OR count(*) >= $2
+        ORDER BY min(release_at)
+        LIMIT $1`,
+      [limit, maxItems]
+    );
+
+    const released: ReleasedBucket[] = [];
+    // One transaction per bucket: a problem with one should not hold the others back.
+    for (const { digest_key: key } of due) {
+      const bucket = await transaction(this.pool, (client) => this.releaseBucket(client, key));
+      if (bucket) released.push(bucket);
+    }
+    return released;
+  }
+
+  private async releaseBucket(db: Queryable, key: string): Promise<ReleasedBucket | null> {
+    // Two instances may find the same bucket due at the same moment. The first takes
+    // this lock for the length of its transaction; the second moves on. Advisory locks
+    // are per database, not per schema, so the schema is part of what is locked.
+    const lock = await db.query<{ locked: boolean }>(
+      "SELECT pg_try_advisory_xact_lock(hashtextextended(current_schema() || '/' || $1, 0)) AS locked",
+      [key]
+    );
+    if (!lock.rows[0]!.locked) return null;
+
+    const { rows: held } = await db.query<Notification>(
+      "SELECT * FROM notifications WHERE status = 'held' AND digest_key = $1 ORDER BY created_at, id FOR UPDATE",
+      [key]
+    );
+    if (held.length === 0) return null;
+
+    if (held.length === 1) {
+      const { rows } = await db.query<Notification>(
+        "UPDATE notifications SET status = 'pending', release_at = NULL, updated_at = now() WHERE id = $1 RETURNING *",
+        [held[0]!.id]
+      );
+      await this.startNextChannel(db, rows[0]!);
+      return { key, size: 1, digestId: null };
+    }
+
+    const oldest = held[0]!;
+    const newest = held.at(-1)!;
+    const items: DigestItem[] = held.map((member) => ({ template: member.template, data: member.data }));
+    const { rows } = await db.query<Notification>(
+      `INSERT INTO notifications (recipient, template, data, group_key, plan, fallback_after_ms, step, digest_key)
+       VALUES ($1, $2, $3, $4, $5, $6, -1, $7)
+       RETURNING *`,
+      // The newest member has the freshest addresses; the oldest set the terms.
+      [newest.recipient, DIGEST_TEMPLATE, { items }, oldest.group_key, JSON.stringify(oldest.plan), oldest.fallback_after_ms, key]
+    );
+    const digest = rows[0]!;
+
+    // Members first, so that whatever starting the digest reports reaches them too.
+    await db.query(
+      "UPDATE notifications SET status = 'pending', merged_into = $1, release_at = NULL, updated_at = now() WHERE id = ANY($2::uuid[])",
+      [digest.id, held.map((member) => member.id)]
+    );
+    await this.startNextChannel(db, digest);
+    return { key, size: held.length, digestId: digest.id };
   }
 
   /** A notification with the deliveries of its current run; null if there is no such notification. */
@@ -768,11 +904,14 @@ export class NotificationStore {
   /**
    * Notifications no channel could deliver, most recently failed first.
    * Page through with `before`: the `failed_at` and `id` of the last one seen.
+   *
+   * A failed digest is listed once, as the digest - not once per member. It is
+   * the thing that can be replayed.
    */
   async listDeadLetters(options: { limit?: number; before?: { failedAt: Date; id: string }; template?: string } = {}): Promise<NotificationDetails[]> {
     const { rows } = await this.pool.query<Notification>(
       `SELECT * FROM notifications
-        WHERE status = 'failed'
+        WHERE status = 'failed' AND merged_into IS NULL
           AND ($2::timestamptz IS NULL OR (failed_at, id) < ($2::timestamptz, $3::uuid))
           AND ($4::text IS NULL OR template = $4)
         ORDER BY failed_at DESC, id DESC
@@ -793,12 +932,19 @@ export class NotificationStore {
         `UPDATE notifications
             SET status = 'pending', run = run + 1, step = -1, last_error = NULL, failed_at = NULL,
                 sent_at = NULL, escalate_at = NULL, updated_at = now()
-          WHERE id = $1 AND status = 'failed'
+          WHERE id = $1 AND status = 'failed' AND merged_into IS NULL
           RETURNING *`,
         [id]
       );
       if (!rows[0]) return null;
 
+      // Replaying a digest puts its members back in play with it (rule 7).
+      await client.query(
+        `UPDATE notifications
+            SET status = 'pending', last_error = NULL, failed_at = NULL, sent_at = NULL, updated_at = now()
+          WHERE merged_into = $1`,
+        [id]
+      );
       await this.startNextChannel(client, rows[0]);
       return this.details(client, id);
     });
@@ -808,7 +954,7 @@ export class NotificationStore {
   async replayMany(options: { limit: number; template?: string }): Promise<string[]> {
     const { rows } = await this.pool.query<{ id: string }>(
       `SELECT id FROM notifications
-        WHERE status = 'failed' AND ($2::text IS NULL OR template = $2)
+        WHERE status = 'failed' AND merged_into IS NULL AND ($2::text IS NULL OR template = $2)
         ORDER BY failed_at, id
         LIMIT $1`,
       [options.limit, options.template ?? null]
@@ -942,10 +1088,25 @@ export class NotificationStore {
    */
   private async recordEvent(db: Queryable, type: string, notification: Notification, channel?: Channel): Promise<void> {
     const [details] = await this.withDeliveries(db, [notification]);
+    if (notification.template !== DIGEST_TEMPLATE) return this.insertEvent(db, type, details!, channel);
+
+    // Rule 7. The caller never asked for a digest and has no record of one: it asked
+    // for the members. Bring each up to date with the digest and report on each.
+    const { rows: members } = await db.query<Notification>(
+      `UPDATE notifications
+          SET status = $2, delivered_via = $3, last_error = $4, sent_at = $5, delivered_at = $6, failed_at = $7, updated_at = now()
+        WHERE merged_into = $1
+        RETURNING *`,
+      [notification.id, notification.status, notification.delivered_via, notification.last_error, notification.sent_at, notification.delivered_at, notification.failed_at]
+    );
+    for (const member of members) await this.insertEvent(db, type, { ...member, deliveries: details!.deliveries }, channel);
+  }
+
+  private async insertEvent(db: Queryable, type: string, notification: NotificationDetails, channel?: Channel): Promise<void> {
     await db.query("INSERT INTO webhook_events (notification_id, type, payload) VALUES ($1, $2, $3)", [
       notification.id,
       type,
-      { type, occurred_at: happenedAt(type, notification).toISOString(), channel: channel ?? null, notification: summarize(details!) },
+      { type, occurred_at: happenedAt(type, notification).toISOString(), channel: channel ?? null, notification: summarize(notification) },
     ]);
   }
 
@@ -953,7 +1114,12 @@ export class NotificationStore {
 
   async stats(): Promise<QueueStats> {
     const [notifications, deliveries, due, counts, tasks] = await Promise.all([
-      this.pool.query<{ status: NotificationStatus; total: string }>("SELECT status, count(*) AS total FROM notifications GROUP BY status"),
+      this.pool.query<{ status: NotificationStatus | "digests"; total: string }>(
+        `SELECT status, count(*) AS total FROM notifications WHERE template <> $1 GROUP BY status
+         UNION ALL
+         SELECT 'digests', count(*) FROM notifications WHERE template = $1`,
+        [DIGEST_TEMPLATE]
+      ),
       this.pool.query<{ channel: Channel; status: DeliveryStatus; total: string }>(
         "SELECT channel, status, count(*) AS total FROM deliveries GROUP BY channel, status"
       ),
@@ -972,14 +1138,18 @@ export class NotificationStore {
     ]);
 
     const stats: QueueStats = {
-      notifications: { pending: 0, delivered: 0, unconfirmed: 0, failed: 0 },
+      notifications: { held: 0, pending: 0, delivered: 0, unconfirmed: 0, failed: 0 },
+      digests: 0,
       channels: Object.fromEntries(CHANNELS.map((channel) => [channel, { due: 0, oldest_due_seconds: 0 }])) as QueueStats["channels"],
       suppressions: Number(counts.rows[0]!.suppressions),
       webhooks_pending: Number(counts.rows[0]!.pending),
       webhooks_abandoned: Number(counts.rows[0]!.abandoned),
       maintenance: {},
     };
-    for (const row of notifications.rows) stats.notifications[row.status] = Number(row.total);
+    for (const row of notifications.rows) {
+      if (row.status === "digests") stats.digests = Number(row.total);
+      else stats.notifications[row.status] = Number(row.total);
+    }
     for (const row of deliveries.rows) stats.channels[row.channel][row.status] = Number(row.total);
     for (const row of due.rows) Object.assign(stats.channels[row.channel], { due: Number(row.due), oldest_due_seconds: Math.round(Number(row.oldest)) });
     for (const row of tasks.rows) stats.maintenance[row.name] = { last_run_at: row.last_run_at?.toISOString() ?? null, last_result: row.last_result };
@@ -998,21 +1168,25 @@ export class NotificationStore {
     return details!;
   }
 
-  /** Attaches to each notification the deliveries of its current run. */
+  /**
+   * Attaches to each notification the deliveries of its current run - or, for
+   * a member of a digest, those of the digest, since that is what carries it.
+   */
   private async withDeliveries(db: Queryable, notifications: Notification[]): Promise<NotificationDetails[]> {
     if (notifications.length === 0) return [];
 
+    const carrier = (notification: Notification) => notification.merged_into ?? notification.id;
     const { rows } = await db.query<Delivery>(
       `SELECT d.*
          FROM deliveries d
          JOIN notifications n ON n.id = d.notification_id AND n.run = d.run
         WHERE d.notification_id = ANY($1::uuid[])
         ORDER BY d.step, d.created_at`,
-      [notifications.map((notification) => notification.id)]
+      [[...new Set(notifications.map(carrier))]]
     );
     return notifications.map((notification) => ({
       ...notification,
-      deliveries: rows.filter((delivery) => delivery.notification_id === notification.id),
+      deliveries: rows.filter((delivery) => delivery.notification_id === carrier(notification)),
     }));
   }
 }
@@ -1037,6 +1211,9 @@ export function summarize(notification: NotificationDetails) {
     template: notification.template,
     group: notification.group_key,
     status: notification.status,
+    // While held: when its digest window closes. Afterwards: the digest it went out in, if any.
+    held_until: notification.status === "held" ? iso(notification.release_at) : null,
+    digest_id: notification.merged_into,
     delivered_via: notification.delivered_via,
     channels: notification.plan,
     run: notification.run,

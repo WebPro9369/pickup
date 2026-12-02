@@ -61,6 +61,14 @@ class NotificationTest < ActiveSupport::TestCase
     assert_equal({ channels: %w[email push sms], fallback_after: 2.minutes }, notifications(:delivered).plan)
   end
 
+  test "comments on an event are digested per event; other things are not" do
+    comment = Notification.new(template: "comment_created", data: { "event_id" => 12 })
+
+    assert_equal({ key: "comment_created:event:12", window: 60.seconds }, comment.digest)
+    assert_nil Notification.new(template: "event_cancelled", data: { "event_id" => 12 }).digest
+    assert_nil Notification.new(template: "comment_created", data: {}).digest, "nothing to group it by"
+  end
+
   test "notifications about the same event share a group" do
     with_event = Notification.new(data: { "event_id" => 12 })
 

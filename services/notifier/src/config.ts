@@ -36,6 +36,8 @@ export interface WorkerConfig {
   receiptTimeoutMs: number;
   /** How long to keep asking before leaving a notification as "sent, never confirmed". */
   receiptGiveUpMs: number;
+  /** A digest bucket is closed early once it holds this many notifications. */
+  digestMaxItems: number;
 }
 
 export interface ProviderConfig {
@@ -133,6 +135,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       lookupSlaMs: number(env.PROVIDER_LOOKUP_SLA_MS, 5000),
       receiptTimeoutMs: number(env.RECEIPT_TIMEOUT_MS, 10_000),
       receiptGiveUpMs: number(env.RECEIPT_GIVE_UP_MS, 5 * 60_000),
+      digestMaxItems: number(env.DIGEST_MAX_ITEMS, 20),
     },
     // Each a notch below what the provider allows (e-mail 5/s, push 25/s, SMS 2/s): our
     // clock and its clock are not the same clock, and running right at the limit means

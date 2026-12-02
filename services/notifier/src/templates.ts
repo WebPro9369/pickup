@@ -60,6 +60,18 @@ const templates: Record<string, Template> = {
 // A text message is billed per 160 characters. One segment is plenty.
 const SMS_LIMIT = 160;
 
+/**
+ * The template of a digest: one message standing for several notifications.
+ * It is created by the notifier itself and cannot be requested by a caller;
+ * its `data.items` are the template and data of each notification it carries.
+ */
+export const DIGEST_TEMPLATE = "digest";
+
+export interface DigestItem {
+  template: string;
+  data: Data;
+}
+
 export function templateNames(): string[] {
   return Object.keys(templates);
 }
@@ -99,8 +111,39 @@ export function renderFor(channel: Channel, name: string, data: Data): Content {
   const brief = template.brief?.(values) ?? email.subject;
   if (channel === "push") return { subject: email.subject, body: brief };
 
-  const text = `Pickup: ${brief}`;
-  return { subject: null, body: text.length > SMS_LIMIT ? `${text.slice(0, SMS_LIMIT - 1)}…` : text };
+  return { subject: null, body: clip(`Pickup: ${brief}`, SMS_LIMIT) };
+}
+
+const clip = (text: string, limit: number) => (text.length > limit ? `${text.slice(0, limit - 1)}…` : text);
+
+/** The one-line version of a notification, as used for push, SMS and digest entries. */
+export function brief(name: string, data: Data): string {
+  const { template, values } = prepare(name, data);
+  return template.brief?.(values) ?? template.render(values).subject;
+}
+
+/**
+ * Renders several notifications as one message:
+ *   email  a subject counting them, and one line each, oldest first
+ *   push   the same title, the latest line, and how many more there are
+ *   sms    the count and the latest line, in a single segment
+ * If they are all about the same event, the subject says which.
+ */
+export function renderDigest(channel: Channel, items: DigestItem[], recipientName?: string): Content {
+  const lines = items.map((item) => brief(item.template, { recipient_name: recipientName, ...item.data }));
+  const events = new Set(items.map((item) => item.data.event_title).filter((title) => typeof title === "string" && title !== ""));
+  const about = events.size === 1 ? ` on ${[...events][0] as string}` : " from Pickup";
+  const subject = `${lines.length} updates${about}`;
+  const latest = lines.at(-1) ?? "";
+
+  switch (channel) {
+    case "email":
+      return { subject, body: lines.map((line) => `- ${line}`).join("\n") };
+    case "push":
+      return { subject, body: lines.length > 1 ? `${latest} (+${lines.length - 1} more)` : latest };
+    case "sms":
+      return { subject: null, body: clip(`Pickup: ${subject}. Latest: ${latest}`, SMS_LIMIT) };
+  }
 }
 
 export interface Composed extends Content {
@@ -114,6 +157,11 @@ export interface Composed extends Content {
 export function compose(notification: { recipient: Recipient; template: string; data: Data }, channel: Channel): Composed | null {
   const address = addressFor(notification.recipient, channel);
   if (!address) return null;
+
+  if (notification.template === DIGEST_TEMPLATE) {
+    const items = (notification.data.items ?? []) as DigestItem[];
+    return { address, ...renderDigest(channel, items, notification.recipient.name) };
+  }
 
   const data = { recipient_name: notification.recipient.name, ...notification.data };
   return { address, ...renderFor(channel, notification.template, data) };

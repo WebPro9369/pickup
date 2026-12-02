@@ -27,7 +27,7 @@ export function testConfig(overrides: DeepPartial<Config> = {}): Config {
     port: 0,
     internalToken: INTERNAL_TOKEN,
     database: loadDatabaseConfig({ ...process.env, NODE_ENV: "test" }),
-    worker: { concurrency: 4, pollMs: 20, leaseMs: 5000, maxAttempts: 3, backoffBaseMs: 0, backoffCapMs: 0, providerTimeoutMs: 50, lookupSlaMs: 0, receiptTimeoutMs: 60_000, receiptGiveUpMs: 300_000 },
+    worker: { concurrency: 4, pollMs: 20, leaseMs: 5000, maxAttempts: 3, backoffBaseMs: 0, backoffCapMs: 0, providerTimeoutMs: 50, lookupSlaMs: 0, receiptTimeoutMs: 60_000, receiptGiveUpMs: 300_000, digestMaxItems: 20 },
     rateLimits: {
       email: { perSecond: 10_000, burst: 10_000 },
       push: { perSecond: 10_000, burst: 10_000 },

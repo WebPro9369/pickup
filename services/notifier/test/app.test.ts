@@ -129,6 +129,42 @@ test("rejects a recipient who cannot be reached on any requested channel", async
   assert.equal((await post({ ...requestBody, channels: ["sms", "email"] })).statusCode, 202, "one reachable channel is enough");
 });
 
+test("a notification posted with a digest key is held, and says until when", async () => {
+  const response = await post({ ...requestBody, digest: { key: "comments:event:3", window_ms: 60_000 } });
+
+  assert.equal(response.statusCode, 202);
+  assert.equal(response.json().status, "held");
+  assert.ok(new Date(response.json().held_until).getTime() > Date.now() + 50_000);
+
+  const shown = (await get(`/notifications/${response.json().id}`)).json();
+  assert.deepEqual([shown.status, shown.held_until, shown.deliveries], ["held", response.json().held_until, []]);
+  assert.equal((await get("/stats")).json().queue.notifications.held, 1);
+});
+
+test("digested notifications each report the digest they went out in", async () => {
+  const digest = { key: "comments:event:3", window_ms: 0 };
+  const first = (await post({ ...requestBody, digest })).json();
+  const second = (await post({ ...requestBody, reference: "43", digest })).json();
+
+  await drain(notifier);
+
+  const [a, b] = [(await get(`/notifications/${first.id}`)).json(), (await get(`/notifications/${second.id}`)).json()];
+  assert.ok(a.digest_id);
+  assert.equal(a.digest_id, b.digest_id);
+  assert.deepEqual([a.reference, b.reference, a.deliveries[0].status], ["42", "43", "sent"]);
+  assert.equal(notifier.provider.sends, 1);
+  assert.equal((await get(`/notifications/${a.digest_id}`)).json().template, "digest");
+});
+
+test("digest settings are validated, and the digest template cannot be posted", async () => {
+  assert.equal((await post({ ...requestBody, digest: { key: "x" } })).statusCode, 400);
+  assert.equal((await post({ ...requestBody, digest: { key: "", window_ms: 1000 } })).statusCode, 400);
+  assert.equal((await post({ ...requestBody, digest: { key: "x", window_ms: -1 } })).statusCode, 400);
+
+  const reserved = await post({ ...requestBody, template: "digest", data: { items: [] } });
+  assert.deepEqual([reserved.statusCode, reserved.json().error], [422, "invalid_template"]);
+});
+
 // Documents a known limitation rather than a feature: see "Known limitations" in the README.
 test("KNOWN LIMITATION: the same request posted twice is queued twice", async () => {
   const first = (await post(requestBody)).json();

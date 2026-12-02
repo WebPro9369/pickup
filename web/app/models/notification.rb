@@ -27,6 +27,10 @@ class Notification < ApplicationRecord
   }.freeze
   DEFAULT_PLAN = { channels: %w[email], fallback_after: nil }.freeze
 
+  # Kinds of notification that come in bursts and are better read together:
+  # the notifier holds them briefly and sends each person one digest per event.
+  DIGESTED = %w[comment_created].freeze
+
   belongs_to :user
 
   validates :template, presence: true
@@ -52,6 +56,13 @@ class Notification < ApplicationRecord
   def group
     event_id = data["event_id"]
     "event:#{event_id}" if event_id.present?
+  end
+
+  # How the notifier should batch this notification with others, if at all.
+  def digest
+    return unless DIGESTED.include?(template) && group
+
+    { key: "#{template}:#{group}", window: Rails.configuration.x.notifier.comment_digest_window }
   end
 
   def final?

@@ -26,8 +26,10 @@ export interface WorkerDeps {
   id?: string;
 }
 
-// How many overdue fallbacks one pass starts. They are cheap (no provider call), so this is generous.
+// How many overdue fallbacks, and how many digest buckets, one pass deals with.
+// Both are cheap (no provider call), so these are generous.
 const ESCALATION_BATCH = 50;
+const DIGEST_BATCH = 50;
 const PURGE_TASK = "purge";
 // How often an instance bothers to ask whether housekeeping is due.
 const MAINTENANCE_CHECK_MS = 30_000;
@@ -38,6 +40,10 @@ const MAINTENANCE_CHECK_MS = 30_000;
  * delivery queue through the provider, and tidies up now and then.
  *
  * Each pass of the loop:
+ *
+ *  0. RELEASE. Digest buckets whose window has closed (or that are full) are
+ *     turned into something to send: the notification itself if it was alone,
+ *     one digest if there were several.
  *
  *  1. ESCALATE. Notifications whose current channel has had its time without
  *     delivering get their next channel started (in the database only).
@@ -113,14 +119,14 @@ export class DeliveryWorker {
   }
 
   /**
-   * One pass: escalate, verify, send. Returns how many things were picked up.
+   * One pass: release digests, escalate, verify, send. Returns how many things were picked up.
    * The loop calls this; tests call it directly, then `idle()`.
    */
   async tick(): Promise<number> {
     const { config, store } = this.deps;
     this.retryInMs = null;
 
-    const escalated = await this.escalate();
+    const escalated = (await this.releaseDigests()) + (await this.escalate());
 
     let free = config.concurrency - this.inFlight.size;
     if (free <= 0) return escalated;
@@ -229,6 +235,20 @@ export class DeliveryWorker {
 
   private holdBack(ms: number): void {
     this.retryInMs = this.retryInMs === null ? ms : Math.min(this.retryInMs, ms);
+  }
+
+  // --- Releasing digests -----------------------------------------------------------
+
+  private async releaseDigests(): Promise<number> {
+    const { config, store, log } = this.deps;
+    const buckets = await store.releaseDigests(DIGEST_BATCH, config.digestMaxItems);
+    for (const { key, size, digestId } of buckets) {
+      if (digestId) log.info({ key, size, digestId }, `digest ${digestId}: ${size} notifications for "${key}" go out as one`);
+      else log.debug({ key }, `nothing else arrived for "${key}": released on its own`);
+    }
+    // A digest to an address that is suppressed everywhere is concluded on the spot, which writes events.
+    if (buckets.length > 0) this.deps.onEvent?.();
+    return buckets.length;
   }
 
   // --- Escalating ------------------------------------------------------------------

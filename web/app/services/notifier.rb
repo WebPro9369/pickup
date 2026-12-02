@@ -12,8 +12,10 @@ module Notifier
   #   channels        which channels to try, in order (the notifier defaults to e-mail)
   #   fallback_after  how long a channel gets before the next is tried as well
   #   group           notifications in different groups take turns in the queue
+  #   digest          { key:, window: } - hold it for up to `window` and send it together
+  #                   with this user's other notifications that carry the same key
   #   reference       echoed back in the status webhooks so we can find our record
-  def deliver(user:, template:, data: {}, reference: nil, channels: nil, fallback_after: nil, group: nil)
+  def deliver(user:, template:, data: {}, reference: nil, channels: nil, fallback_after: nil, group: nil, digest: nil)
     client.post("/notifications", {
       to: { user_id: user.id, email: user.email, name: user.name, phone: user.phone, push_token: user.push_token }.compact,
       template: template,
@@ -21,7 +23,8 @@ module Notifier
       reference: reference,
       channels: channels,
       fallback_after_ms: fallback_after&.in_milliseconds&.to_i,
-      group: group
+      group: group,
+      digest: digest && { key: digest.fetch(:key), window_ms: digest.fetch(:window).in_milliseconds.to_i }
     }.compact)
   end
 

@@ -41,6 +41,18 @@ class DeliverNotificationJobTest < ActiveJob::TestCase
     assert_requested request
   end
 
+  test "a comment notification asks to be digested with the others on its event" do
+    comment = Notification.create!(user: users(:leo), template: "comment_created", data: { author_name: "Sam", event_title: "Basketball", excerpt: "hi", event_id: 7 })
+    request = stub_notifier(body: { id: SecureRandom.uuid, status: "held" }).with(
+      body: hash_including("group" => "event:7", "digest" => { "key" => "comment_created:event:7", "window_ms" => 60_000 })
+    )
+
+    DeliverNotificationJob.perform_now(comment.id)
+
+    assert_requested request
+    assert comment.reload.accepted?, "held by the notifier is still accepted as far as we are concerned"
+  end
+
   test "does nothing for a notification that was already handed over" do
     DeliverNotificationJob.perform_now(notifications(:accepted).id)
 

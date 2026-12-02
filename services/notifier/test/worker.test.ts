@@ -330,6 +330,52 @@ test("a delivery whose address was suppressed while it waited is closed, and its
   assert.equal(await notifier.limiters.email.available(), 1, "nothing was sent, so nothing was spent");
 });
 
+// --- Digests ---------------------------------------------------------------------
+
+const comment = (author: string, windowMs: number) =>
+  newNotification({
+    reference: `comment-by-${author.toLowerCase()}`,
+    template: "comment_created",
+    data: { author_name: author, event_title: "Sunday basketball", excerpt: `${author} says hi` },
+    digest: { key: "comments:event:3", windowMs },
+  });
+
+test("notifications held for a digest go out as one message when the window closes", async () => {
+  const notifier = testNotifier(db);
+  const members = [];
+  for (const author of ["Leo", "Sam", "Priya"]) members.push(await notifier.store.enqueue(comment(author, 40)));
+
+  await drain(notifier);
+  assert.equal(notifier.provider.sends, 0, "nothing goes out while the window is open");
+
+  await wait(60);
+  await drain(notifier);
+
+  assert.deepEqual(notifier.provider.messages.map((m) => [m.to, m.subject]), [["maya@example.com", "3 updates on Sunday basketball"]]);
+  assert.match(notifier.provider.messages[0]!.body, /^- Leo on Sunday basketball: Leo says hi\n- Sam .*\n- Priya .*$/);
+  for (const member of members) assert.equal((await notifier.store.find(member.id))!.deliveries[0]!.status, "sent");
+  assert.deepEqual(await eventTypes(), ["notification.sent", "notification.sent", "notification.sent"]);
+});
+
+test("a held notification with nothing to be digested with is sent as itself", async () => {
+  const notifier = testNotifier(db);
+  await notifier.store.enqueue(comment("Leo", 0));
+
+  await drain(notifier);
+
+  assert.deepEqual(notifier.provider.messages.map((m) => m.subject), ["New comment on Sunday basketball"]);
+});
+
+test("a bucket that fills up does not wait for its window", async () => {
+  const notifier = testNotifier(db, { worker: { digestMaxItems: 2 } });
+  await notifier.store.enqueue(comment("Leo", 600_000));
+  await notifier.store.enqueue(comment("Sam", 600_000));
+
+  await drain(notifier);
+
+  assert.deepEqual(notifier.provider.messages.map((m) => m.subject), ["2 updates on Sunday basketball"]);
+});
+
 // --- Throttling ------------------------------------------------------------------
 
 test("never has more work in flight than the configured concurrency", async () => {

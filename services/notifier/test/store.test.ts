@@ -433,6 +433,150 @@ test("with the plan exhausted, the notification waits for whatever is still out 
   assert.equal((await store.find(notification.id))!.last_error, "email: mailbox does not exist; push: provider answered 503");
 });
 
+test("escalation passes over channels that cannot be tried", async () => {
+  const noApp = { user_id: 7, email: "diego@example.com", phone: "+15551230007" };
+  const { notification } = await sent("msg_1", { recipient: noApp, channels: ["email", "push", "sms"], fallbackAfterMs: 0 });
+
+  assert.deepEqual(await store.escalateDue(10), [{ id: notification.id, from: "email", to: "sms" }]);
+
+  assert.deepEqual(await statusOf(notification.id), ["pending", "email:sent", "push:skipped", "sms:queued"]);
+});
+
+test("escalating onto nothing leaves the notification waiting for what is already out", async () => {
+  const emailOnly = { user_id: 8, email: "noor@example.com" };
+  const { notification } = await sent("msg_1", { recipient: emailOnly, channels: ["email", "push"], fallbackAfterMs: 0 });
+
+  await store.escalateDue(10);
+  assert.deepEqual(await statusOf(notification.id), ["pending", "email:sent", "push:skipped"], "the e-mail may still arrive");
+  assert.deepEqual(await eventTypes(), ["notification.sent"]);
+
+  await store.applyOutcome({ status: "bounced", providerMessageId: "msg_1", reason: "mailbox is full" });
+  assert.deepEqual(await statusOf(notification.id), ["failed", "email:bounced", "push:skipped"]);
+});
+
+test("escalateDue takes the most overdue first, up to its limit", async () => {
+  const ids = [];
+  for (let i = 0; i < 3; i += 1) ids.push((await store.enqueue(newNotification({ recipient: maya, channels: ["email", "sms"], fallbackAfterMs: 60_000 }))).id);
+  await sql("UPDATE notifications SET escalate_at = now() - interval '1 second' * (CASE id WHEN $1 THEN 10 WHEN $2 THEN 30 ELSE 20 END)", [ids[0], ids[1]]);
+
+  const first = await store.escalateDue(2);
+
+  assert.deepEqual(first.map((escalated) => escalated.id), [ids[1], ids[2]]);
+  assert.deepEqual((await store.escalateDue(2)).map((escalated) => escalated.id), [ids[0]]);
+});
+
+test("giving up on a confirmation moves on to the next channel", async () => {
+  const { notification, delivery } = await sent("msg_1", { recipient: maya, channels: ["email", "sms"] });
+  await sql("UPDATE deliveries SET verify_at = now()");
+  await store.claimForVerification("worker-b", 10, 5000);
+
+  await store.stopWaiting(delivery.id, "worker-b", "delivery never confirmed");
+
+  assert.deepEqual(await statusOf(notification.id), ["pending", "email:unconfirmed", "sms:queued"]);
+});
+
+test("a late bounce on one channel after another delivered changes only that delivery", async () => {
+  const { notification } = await sent("msg_1", { recipient: maya, channels: ["email", "push"], fallbackAfterMs: 0 });
+  await store.escalateDue(10);
+  const [push] = await store.claim("worker-a", "push", 1, 5000);
+  await store.markSent(push!.id, "worker-a", "msg_2", 60_000);
+  await store.applyOutcome({ status: "delivered", providerMessageId: "msg_2" });
+
+  await store.applyOutcome({ status: "bounced", providerMessageId: "msg_1", reason: "mailbox does not exist", hard: true });
+
+  const stored = (await store.find(notification.id))!;
+  assert.deepEqual([stored.status, stored.delivered_via, stored.last_error], ["delivered", "push", null]);
+  assert.deepEqual(await statusOf(notification.id), ["delivered", "email:bounced", "push:delivered"]);
+  assert.equal((await store.listSuppressions()).length, 1, "the bad address is still worth remembering");
+});
+
+// --- Things happening at once (rules 4 and 5) -------------------------------------
+
+test("two channels delivering at the same moment produce one delivered event", async () => {
+  for (let round = 0; round < 5; round += 1) {
+    await db.reset();
+    const { notification } = await sent("msg_1", { recipient: maya, channels: ["email", "push"], fallbackAfterMs: 0 });
+    await store.escalateDue(10);
+    const [push] = await store.claim("worker-a", "push", 1, 5000);
+    await store.markSent(push!.id, "worker-a", "msg_2", 60_000);
+
+    const results = await Promise.all([
+      store.applyOutcome({ status: "delivered", providerMessageId: "msg_1" }),
+      store.applyOutcome({ status: "delivered", providerMessageId: "msg_2" }),
+    ]);
+
+    assert.deepEqual(results, ["applied", "applied"]);
+    assert.equal((await store.find(notification.id))!.status, "delivered");
+    assert.equal((await eventTypes()).filter((type) => type === "notification.delivered").length, 1, `round ${round}`);
+  }
+});
+
+test("a delivery landing while a sibling channel is being claimed neither deadlocks nor loses anything", async () => {
+  for (let round = 0; round < 8; round += 1) {
+    await db.reset();
+    const { notification } = await sent("msg_1", { recipient: maya, channels: ["email", "push"], fallbackAfterMs: 0 });
+    await store.escalateDue(10);
+
+    const [outcome, batch] = await Promise.all([
+      store.applyOutcome({ status: "delivered", providerMessageId: "msg_1" }),
+      store.claim("worker-a", "push", 1, 5000),
+    ]);
+
+    assert.equal(outcome, "applied");
+    const stored = (await store.find(notification.id))!;
+    assert.equal(stored.status, "delivered");
+    // Either the cancellation got there first, or the claim did - never both, never neither.
+    const push = deliveryOn(stored, "push");
+    assert.equal(push.status, batch.length === 1 ? "sending" : "cancelled", `round ${round}`);
+  }
+});
+
+test("one channel failing while another delivers never leaves the notification failed", async () => {
+  for (let round = 0; round < 8; round += 1) {
+    await db.reset();
+    const { notification } = await sent("msg_1", { recipient: maya, channels: ["email", "push"], fallbackAfterMs: 0 });
+    await store.escalateDue(10);
+    const [push] = await store.claim("worker-a", "push", 1, 5000);
+
+    await Promise.all([
+      store.markFailed(push!.id, "worker-a", "provider answered 503"),
+      store.applyOutcome({ status: "delivered", providerMessageId: "msg_1" }),
+    ]);
+
+    const stored = (await store.find(notification.id))!;
+    assert.deepEqual([stored.status, stored.delivered_via, stored.failed_at], ["delivered", "email", null], `round ${round}`);
+    assert.deepEqual((await eventTypes()).filter((type) => type !== "notification.sent"), ["notification.delivered"]);
+  }
+});
+
+test("replaying one dead letter from several places at once starts a single new run", async () => {
+  const { notification, delivery } = await claimed();
+  await store.markFailed(delivery.id, "worker-a", "provider answered 503");
+
+  const results = await Promise.all(Array.from({ length: 5 }, () => store.replay(notification.id)));
+
+  assert.equal(results.filter(Boolean).length, 1);
+  const stored = (await store.find(notification.id))!;
+  assert.deepEqual([stored.run, stored.deliveries.map((d) => d.status)], [2, ["queued"]]);
+});
+
+test("a delivery that is backing off does not hold up the rest of its group", async () => {
+  const first = await claimed("worker-a", 5000, { group: "event:busy", reference: "backing-off" });
+  await store.retryLater(first.delivery.id, "worker-a", "provider answered 503", 60_000);
+  await store.enqueue(newNotification({ group: "event:busy", reference: "ready" }));
+
+  const batch = await store.claim("worker-a", "email", 5, 5000);
+
+  assert.deepEqual(await Promise.all(batch.map(async (d) => (await store.find(d.notification_id))!.reference)), ["ready"]);
+});
+
+test("dueCounts stops counting at the limit it is given", async () => {
+  for (let i = 0; i < 6; i += 1) await store.enqueue(newNotification());
+  await store.enqueue(newNotification({ recipient: maya, channels: ["sms"] }));
+
+  assert.deepEqual(await store.dueCounts(4), { email: 4, push: 0, sms: 1 });
+});
+
 // --- Suppression list ------------------------------------------------------------
 
 test("a bounce suppresses the address, and later notifications pass that channel over", async () => {
@@ -574,6 +718,198 @@ test("replayMany replays the oldest failures first, optionally of one template",
   assert.deepEqual((await store.listDeadLetters()).map((dead) => dead.id), [newest.id]);
 });
 
+// --- Digests ---------------------------------------------------------------------
+
+const commentBy = (author: string, overrides: Partial<NewNotification> = {}): NewNotification =>
+  newNotification({
+    reference: `comment-by-${author.toLowerCase()}`,
+    template: "comment_created",
+    data: { author_name: author, event_title: "Sunday basketball", excerpt: `${author} says hi`, event_id: 3 },
+    group: "event:3",
+    digest: { key: "comments:event:3", windowMs: 60_000 },
+    ...overrides,
+  });
+const closeWindows = () => sql("UPDATE notifications SET release_at = now() WHERE status = 'held'");
+/** The digest a member was merged into. */
+const digestOf = async (memberId: string) => (await store.find((await store.find(memberId))!.merged_into!))!;
+
+test("a notification posted for digesting is held: nothing is queued yet", async () => {
+  const held = await store.enqueue(commentBy("Leo"));
+
+  assert.deepEqual([held.status, held.digest_key, held.deliveries.length], ["held", "1:comments:event:3", 0]);
+  assert.ok(Math.abs(held.release_at!.getTime() - held.created_at.getTime() - 60_000) < 100);
+  assert.deepEqual(await store.dueCounts(10), { email: 0, push: 0, sms: 0 });
+  assert.deepEqual(await store.releaseDigests(10, 20), [], "its window is still open");
+  assert.deepEqual(await eventTypes(), []);
+});
+
+test("a notification that is alone when its window closes goes out as itself", async () => {
+  const held = await store.enqueue(commentBy("Leo"));
+  await closeWindows();
+
+  const released = await store.releaseDigests(10, 20);
+
+  assert.deepEqual(released, [{ key: "1:comments:event:3", size: 1, digestId: null }]);
+  const stored = (await store.find(held.id))!;
+  assert.deepEqual([stored.status, stored.merged_into, stored.release_at], ["pending", null, null]);
+  assert.deepEqual([deliveryOn(stored).status, deliveryOn(stored).subject], ["queued", "New comment on Sunday basketball"]);
+  assert.equal((await store.stats()).digests, 0);
+});
+
+test("several notifications in one bucket become a single digest", async () => {
+  const members = [];
+  for (const author of ["Leo", "Sam", "Priya"]) members.push(await store.enqueue(commentBy(author)));
+  await closeWindows();
+
+  const [bucket] = await store.releaseDigests(10, 20);
+
+  assert.deepEqual([bucket?.key, bucket?.size], ["1:comments:event:3", 3]);
+  const digest = (await store.find(bucket!.digestId!))!;
+  assert.deepEqual([digest.template, digest.status, digest.group_key, digest.plan, digest.reference], ["digest", "pending", "event:3", ["email"], null]);
+  const email = deliveryOn(digest);
+  assert.equal(email.subject, "3 updates on Sunday basketball");
+  assert.equal(email.body, "- Leo on Sunday basketball: Leo says hi\n- Sam on Sunday basketball: Sam says hi\n- Priya on Sunday basketball: Priya says hi");
+
+  for (const member of members) {
+    const stored = (await store.find(member.id))!;
+    assert.deepEqual([stored.status, stored.merged_into], ["pending", digest.id]);
+    assert.equal(deliveryOn(stored).id, email.id, "a member shows the digest's delivery as its own");
+  }
+  assert.deepEqual(await store.dueCounts(10), { email: 1, push: 0, sms: 0 }, "one e-mail, not three");
+  assert.deepEqual([(await store.stats()).digests, (await store.stats()).notifications.pending], [1, 3]);
+});
+
+test("buckets are per recipient and per key", async () => {
+  const leo = { user_id: 2, email: "leo@example.com", name: "Leo" };
+  await store.enqueue(commentBy("Sam"));
+  await store.enqueue(commentBy("Priya"));
+  await store.enqueue(commentBy("Sam", { recipient: leo }));
+  await store.enqueue(commentBy("Sam", { digest: { key: "comments:event:4", windowMs: 60_000 } }));
+  await closeWindows();
+
+  const released = await store.releaseDigests(10, 20);
+
+  assert.deepEqual(
+    released.map((bucket) => [bucket.key, bucket.size, bucket.digestId !== null]).sort(),
+    [["1:comments:event:3", 2, true], ["1:comments:event:4", 1, false], ["2:comments:event:3", 1, false]]
+  );
+});
+
+test("a full bucket is closed early; a later arrival starts a new one", async () => {
+  for (const author of ["Leo", "Sam", "Priya"]) await store.enqueue(commentBy(author));
+
+  const [bucket] = await store.releaseDigests(10, 3);
+  assert.deepEqual([bucket?.size, bucket?.digestId !== null], [3, true], "no need to wait out the window");
+
+  const late = await store.enqueue(commentBy("Jonas"));
+  assert.deepEqual([late.status, late.merged_into], ["held", null]);
+  assert.deepEqual(await store.releaseDigests(10, 3), []);
+  assert.equal(deliveryOn(await store.find(bucket!.digestId!)).subject, "3 updates on Sunday basketball", "the digest that went out is not rewritten");
+});
+
+test("two instances closing the same bucket produce one digest", async () => {
+  for (const author of ["Leo", "Sam", "Priya"]) await store.enqueue(commentBy(author));
+  await closeWindows();
+
+  const results = await Promise.all(Array.from({ length: 4 }, () => store.releaseDigests(10, 20)));
+
+  assert.equal(results.flat().length, 1);
+  assert.equal((await store.stats()).digests, 1);
+  assert.deepEqual(await store.dueCounts(10), { email: 1, push: 0, sms: 0 });
+});
+
+test("what happens to a digest is reported once per member, with the member's own reference", async () => {
+  const members = [await store.enqueue(commentBy("Leo")), await store.enqueue(commentBy("Sam"))];
+  await closeWindows();
+  await store.releaseDigests(10, 20);
+  const [delivery] = await store.claim("worker-a", "email", 1, 5000);
+
+  await store.markSent(delivery!.id, "worker-a", "msg_1", 60_000);
+  await store.applyOutcome({ status: "delivered", providerMessageId: "msg_1" });
+
+  for (const member of members) {
+    const stored = (await store.find(member.id))!;
+    assert.deepEqual([stored.status, stored.delivered_via, stored.delivered_at !== null, stored.sent_at !== null], ["delivered", "email", true, true]);
+  }
+  const recorded = await events();
+  assert.deepEqual(recorded.map((event) => [event.type, event.payload.notification.reference]).sort(), [
+    ["notification.delivered", "comment-by-leo"],
+    ["notification.delivered", "comment-by-sam"],
+    ["notification.sent", "comment-by-leo"],
+    ["notification.sent", "comment-by-sam"],
+  ]);
+  const delivered = recorded.find((event) => event.type === "notification.delivered")!.payload.notification;
+  assert.deepEqual([delivered.status, delivered.digest_id, delivered.deliveries.length], ["delivered", (await digestOf(members[0]!.id)).id, 1]);
+});
+
+test("a digest falls back between channels like any other notification", async () => {
+  const member = await store.enqueue(commentBy("Leo", { recipient: maya, channels: ["email", "push"] }));
+  await store.enqueue(commentBy("Sam", { recipient: maya, channels: ["email", "push"] }));
+  await closeWindows();
+  await store.releaseDigests(10, 20);
+  const [email] = await store.claim("worker-a", "email", 1, 5000);
+  await store.markSent(email!.id, "worker-a", "msg_1", 60_000);
+
+  await store.applyOutcome({ status: "bounced", providerMessageId: "msg_1", reason: "mailbox is full" });
+
+  const digest = await digestOf(member.id);
+  assert.deepEqual(digest.deliveries.map((delivery) => `${delivery.channel}:${delivery.status}`), ["email:bounced", "push:queued"]);
+  assert.equal(deliveryOn(digest, "push").body, "Sam on Sunday basketball: Sam says hi (+1 more)");
+  assert.equal((await store.find(member.id))!.status, "pending");
+});
+
+test("a failed digest is one dead letter, and replaying it puts its members back in play", async () => {
+  const members = [await store.enqueue(commentBy("Leo")), await store.enqueue(commentBy("Sam"))];
+  await closeWindows();
+  await store.releaseDigests(10, 20);
+  const [delivery] = await store.claim("worker-a", "email", 1, 5000);
+  await store.markFailed(delivery!.id, "worker-a", "provider answered 503");
+
+  const dead = await store.listDeadLetters();
+  assert.deepEqual(dead.map((letter) => letter.template), ["digest"], "listed once, not once per member");
+  for (const member of members) {
+    assert.deepEqual([(await store.find(member.id))!.status, (await store.find(member.id))!.last_error], ["failed", "email: provider answered 503"]);
+  }
+  assert.equal(await store.replay(members[0]!.id), null, "a member cannot be replayed on its own");
+  assert.deepEqual((await eventTypes()).sort(), ["notification.failed", "notification.failed"]);
+
+  const replayed = (await store.replay(dead[0]!.id))!;
+
+  assert.deepEqual([replayed.status, replayed.run, deliveryOn(replayed).status], ["pending", 2, "queued"]);
+  for (const member of members) {
+    const stored = (await store.find(member.id))!;
+    assert.deepEqual([stored.status, stored.last_error, stored.failed_at], ["pending", null, null]);
+  }
+});
+
+test("a digest whose every address is suppressed fails on the spot, for every member", async () => {
+  await store.addSuppression("email", "maya@example.com", "bounced last week");
+  const members = [await store.enqueue(commentBy("Leo")), await store.enqueue(commentBy("Sam"))];
+  await closeWindows();
+
+  await store.releaseDigests(10, 20);
+
+  for (const member of members) assert.equal((await store.find(member.id))!.status, "failed");
+  assert.deepEqual(await eventTypes(), ["notification.failed", "notification.failed"]);
+});
+
+test("held notifications are never purged; members and digests are, once finished and old", async () => {
+  const day = 24 * 60 * 60 * 1000;
+  const waiting = await store.enqueue(commentBy("Jonas", { digest: { key: "comments:event:9", windowMs: 60_000 } }));
+  const members = [await store.enqueue(commentBy("Leo")), await store.enqueue(commentBy("Sam"))];
+  await sql("UPDATE notifications SET release_at = now() WHERE id = ANY($1::uuid[])", [members.map((member) => member.id)]);
+  const [bucket] = await store.releaseDigests(10, 20);
+  const [delivery] = await store.claim("worker-a", "email", 1, 5000);
+  await store.markSent(delivery!.id, "worker-a", "msg_1", 60_000);
+  await store.applyOutcome({ status: "delivered", providerMessageId: "msg_1" });
+  await sql("UPDATE webhook_events SET delivered_at = now()");
+  await sql("UPDATE notifications SET updated_at = now() - interval '30 days'");
+
+  assert.equal((await store.purge(14 * day)).notifications, 3, "the digest and its two members");
+  assert.equal(await store.find(bucket!.digestId!), null);
+  assert.equal((await store.find(waiting.id))?.status, "held");
+});
+
 // --- Housekeeping ----------------------------------------------------------------
 
 test("purge removes notifications that finished long ago, with their deliveries and events", async () => {
@@ -663,7 +999,7 @@ test("stats summarise notifications, each channel's queue, and the lists", async
 
   const stats = await store.stats();
 
-  assert.deepEqual(stats.notifications, { pending: 3, delivered: 1, unconfirmed: 0, failed: 1 });
+  assert.deepEqual(stats.notifications, { held: 0, pending: 3, delivered: 1, unconfirmed: 0, failed: 1 });
   assert.deepEqual(stats.channels.email, { due: 1, oldest_due_seconds: 0, sent: 1, failed: 1, queued: 1 });
   assert.deepEqual(stats.channels.push, { due: 1, oldest_due_seconds: 0, queued: 1 });
   assert.deepEqual(stats.channels.sms, { due: 0, oldest_due_seconds: 0, delivered: 1 });

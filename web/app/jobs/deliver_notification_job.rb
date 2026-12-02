@@ -14,7 +14,7 @@ class DeliverNotificationJob < ApplicationJob
 
     response = Notifier.deliver(
       user: notification.user, template: notification.template, data: notification.data,
-      reference: notification.id.to_s, group: notification.group, **notification.plan
+      reference: notification.id.to_s, group: notification.group, digest: notification.digest, **notification.plan
     )
     notification.accepted!(response.fetch("id"))
   rescue ServiceClient::Rejected => e

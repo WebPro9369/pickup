@@ -27,7 +27,7 @@ This repository is the starting point for a take-home exercise. **Your task is d
 | --- | --- | --- | --- |
 | [`web/`](web) | Rails 8.1, Postgres, Solid Queue, Minitest | 3000 | The product: accounts, events, joining, comments. Server-rendered HTML. Tracks what happened to every e-mail it asked for. |
 | [`services/realtime/`](services/realtime/README.md) | Node, TypeScript, Fastify, `ws` | 4001 | Pushes live updates to open event pages. Rails publishes over HTTP; browsers subscribe over WebSocket. Numbers every message so reconnecting clients can resume, tracks who is on a page, and polices slow or noisy connections. |
-| [`services/notifier/`](services/notifier/README.md) | Node, TypeScript, Fastify, `pg` | 4002, 4003 | Accepts notifications with a plan — e-mail, then push, then SMS — into a Postgres-backed queue and carries them out in the background, as **two instances** that share the queue and, per channel, one rate limit and one circuit breaker. Queues fairly between events, falls back between channels, never retries a send whose outcome is unknown without asking the provider first, keeps a suppression list and a replayable dead-letter list, cleans up after itself, and reports every step to Rails by signed webhook. |
+| [`services/notifier/`](services/notifier/README.md) | Node, TypeScript, Fastify, `pg` | 4002, 4003 | Accepts notifications with a plan — e-mail, then push, then SMS — into a Postgres-backed queue and carries them out in the background, as **two instances** that share the queue and, per channel, one rate limit and one circuit breaker. Queues fairly between events, digests bursts into one message, falls back between channels, never retries a send whose outcome is unknown without asking the provider first, keeps a suppression list and a replayable dead-letter list, cleans up after itself, and reports every step to Rails by signed webhook. |
 | [`services/mailroom/`](services/mailroom/README.md) | Node, TypeScript, Fastify | 4010 | **Not part of the product.** A local stand-in for a third-party messaging API (e-mail, push, SMS): rate limited per channel, slow, sometimes failing, sometimes accepting a message without answering, with hard and soft bounces, eventually-consistent search and unreliable delivery receipts. No account or network needed. |
 
 Rails never calls the Node services during a web request. Model callbacks enqueue jobs
@@ -107,7 +107,9 @@ re-fetches its state from Rails. Before the token expires the page gets a fresh 
 at random, with every address the user has (e-mail, phone, push token), a plan
 (`Notification::PLANS` — most things are e-mail only; a cancelled event goes e-mail → push → SMS
 with two minutes between), and the event as its `group`, so that one busy event cannot delay
-everyone else's. The notifier stores it and answers `202` straight away. Templates live in the
+everyone else's. Comment notifications also ask to be **digested**: the notifier holds them for a
+minute (`COMMENT_DIGEST_SECONDS`) and sends each person one message per event, however many comments
+arrived. The notifier stores it and answers `202` straight away. Templates live in the
 notifier (`services/notifier/src/templates.ts`).
 
 **Notifier → mailroom.** A worker on either instance sends each channel's message to the provider,
@@ -181,6 +183,7 @@ Everything has a development default, so you don't need to set any of these.
 | `REALTIME_URL` / `REALTIME_PUBLIC_URL` | `http://localhost:4001` / `ws://localhost:4001` | web |
 | `NOTIFIER_URLS` | `http://localhost:4002,http://localhost:4003` | web |
 | `NOTIFIER_WEBHOOK_SECRET` | `dev-notifier-webhook-secret` | web, notifier |
+| `COMMENT_DIGEST_SECONDS` | `60` | web |
 | `WEBHOOK_URL` | `http://localhost:3000/internal/notification_events` | notifier |
 | `INTERNAL_API_TOKEN` | `dev-internal-token` | web, realtime, notifier |
 | `REALTIME_JWT_SECRET` | `dev-realtime-jwt-secret` | web, realtime |

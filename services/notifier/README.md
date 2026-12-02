@@ -27,7 +27,9 @@ A **notification** is what the caller asked for: a recipient, a template, and a 
 it has got round to trying.
 
 ```
-notification   pending ──────────────────────────────▶ delivered   (some channel got through)
+notification   held ─┐                                              (waiting for its digest window)
+                     ▼
+               pending ──────────────────────────────▶ delivered   (some channel got through)
                   │                                 └▶ failed      (none did: a "dead letter")
                   │                                 └▶ unconfirmed (a provider took it; never confirmed)
                   ▼
@@ -51,6 +53,30 @@ delivery       queued ─claim─▶ sending ─accepted─▶ sent ─receipt /
 | `suppressed` | Never queued: the address is on the suppression list. |
 | `skipped` | Never queued: the recipient has no address for this channel. |
 | `cancelled` | Was queued, but another channel delivered first. |
+
+## Digests
+
+Twenty "new comment" e-mails in five minutes should be one e-mail. A notification posted with
+`digest: { key, window_ms }` is not sent straight away: it is **held**, in a bucket with the
+recipient's other held notifications that carry the same key.
+
+When a bucket's oldest notification has waited its full window — or the bucket reaches
+`DIGEST_MAX_ITEMS` (20), whichever is first — the worker closes it:
+
+- **One notification in it:** it is released and sent as itself.
+- **Several:** one new notification with the template `digest` is created to stand for them. It has
+  the plan and group of the oldest member and the content of all of them (`renderDigest` in
+  `src/templates.ts`), and goes through the queue, fallback and all, like any other.
+
+The held notifications become **members** of the digest (`digest_id`). They have no deliveries of
+their own; their status is kept a copy of the digest's. The caller never asked for a digest and has
+no record of one, so whatever happens to it is reported **once per member**, under each member's own
+reference: two comments digested into one e-mail produce two `notification.delivered` webhooks.
+
+A notification that arrives while its bucket is being closed starts a new bucket; a digest is never
+rewritten after it has been created. Two instances that find the same bucket due at the same moment
+are kept apart by a transaction-level advisory lock on the bucket's key. A failed digest is one dead
+letter, and replaying it puts its members back in play with it.
 
 ## The plan: channels and fallback
 
@@ -77,6 +103,9 @@ it (`progress`, `conclude` and `startNextChannel` in `src/store.ts`).
 ## How a pass of the worker goes
 
 `src/worker.ts`, on every instance:
+
+**0. Release digests.** Buckets whose window has closed, or that are full, are turned into something
+to send. No provider call; just rows.
 
 **1. Escalate.** Notifications whose current channel has had its time get their next channel
 started. No provider call; just rows.
@@ -193,6 +222,8 @@ Each channel has its own rate limit and breaker: a broken SMS gateway says nothi
 5. Lock order is delivery first, then its notification. Code that holds a notification and needs
    sibling deliveries skips any that are locked.
 6. Only deliveries of the notification's current run count.
+7. A digest stands for its members: it has the deliveries, they have the caller's references, and
+   everything reported about it is reported once per member.
 
 On `SIGTERM` an instance stops accepting requests, lets sends that are with the provider finish,
 flushes webhooks, and exits. On `kill -9` its in-flight rows wait out their lease and are verified.
@@ -212,12 +243,14 @@ Every endpoint except `/health` and `/provider/receipts` needs
   "channels": ["email", "push", "sms"],
   "fallback_after_ms": 120000,
   "group": "event:3",
+  "digest": { "key": "comment_created:event:3", "window_ms": 60000 },
   "reference": "17"
 }
 ```
 
 | Field | |
 | --- | --- |
+| `digest` | `{ key, window_ms }`: hold it for up to `window_ms` and send it together with this recipient's other notifications that carry the same `key`. Omit to send at once. |
 | `to` | `user_id` is required; `email`, `phone` (international format) and `push_token` are each optional. |
 | `channels` | Channels to try, in order. Default `["email"]`. |
 | `fallback_after_ms` | How long a channel gets before the next is started as well. Omit to move on only when a channel has definitely not delivered. |
@@ -226,7 +259,7 @@ Every endpoint except `/health` and `/provider/receipts` needs
 
 | Status | Meaning |
 | --- | --- |
-| `202 { "id": "<uuid>", "status": "pending", "channels": […] }` | Stored. **Not yet sent.** (`status` is `failed` already if every address was suppressed.) |
+| `202 { "id": "<uuid>", "status": "pending", "channels": […], "held_until": null }` | Stored. **Not yet sent.** `status` is `held` (with `held_until`) when it was posted for digesting, and `failed` already if every address was suppressed. |
 | `400` | Malformed body. |
 | `401` | Missing or wrong bearer token. |
 | `422 { "error": "invalid_template" }` | Unknown template, or its required data is missing. |
@@ -238,7 +271,7 @@ Templates: `participant_joined`, `participant_left`, `comment_created`, `event_c
 
 ```json
 { "id": "…", "reference": "17", "template": "event_cancelled", "group": "event:3", "status": "delivered",
-  "delivered_via": "push", "channels": ["email", "push", "sms"], "run": 1, "last_error": null,
+  "held_until": null, "digest_id": null, "delivered_via": "push", "channels": ["email", "push", "sms"], "run": 1, "last_error": null,
   "created_at": "…", "sent_at": "…", "delivered_at": "…", "failed_at": null,
   "deliveries": [
     { "id": "…", "channel": "email", "status": "bounced", "attempts": 1, "last_error": "mailbox is full", "sent_at": "…", "delivered_at": null, "bounced_at": "…" },
@@ -246,11 +279,14 @@ Templates: `participant_joined`, `participant_left`, `comment_created`, `event_c
   ] }
 ```
 
+For a notification that went out in a digest, `digest_id` names the digest and `deliveries` are the
+digest's.
+
 ### Operations
 
 | Endpoint | |
 | --- | --- |
-| `GET /stats` | Notifications by status; per channel, deliveries by status, how many are due and how long the oldest has waited; suppression and webhook counts; the last housekeeping run; this instance's in-flight work; each channel's shared breaker state and rate-limit tokens. |
+| `GET /stats` | Notifications by status (as the caller sees them: digests are counted separately, their members individually); per channel, deliveries by status, how many are due and how long the oldest has waited; suppression and webhook counts; the last housekeeping run; this instance's in-flight work; each channel's shared breaker state and rate-limit tokens. |
 | `GET /suppressions?channel=&limit=` | The suppression list, newest first. |
 | `PUT /suppressions` `{ channel, address, reason? }` | Add an address by hand. `201` if added, `200` if it was already there. |
 | `DELETE /suppressions?channel=&address=` | Lift a suppression. `204`, or `404` if it was not listed. |
@@ -300,9 +336,9 @@ Signed `X-Pickup-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256 of "<t>.<raw bo
 | File | |
 | --- | --- |
 | `migrations/*.sql` | Schema, applied in name order by `migrate()` in `src/db.ts`. |
-| `src/store.ts` | Every statement: intake, the plan, fair claiming, settling, verification, suppressions, dead letters, housekeeping, the webhook outbox, stats. The largest file by far; its section comments are the map. |
-| `src/worker.ts` | The escalate / verify / send / maintain loop. |
-| `src/channels.ts`, `src/templates.ts` | What a channel is, where a recipient can be reached, and what each channel's content looks like. |
+| `src/store.ts` | Every statement: intake, digests, the plan, fair claiming, settling, verification, suppressions, dead letters, housekeeping, the webhook outbox, stats. The largest file by far; its section comments are the map. |
+| `src/worker.ts` | The release / escalate / verify / send / maintain loop. |
+| `src/channels.ts`, `src/templates.ts` | What a channel is, where a recipient can be reached, and what each channel's content - and a digest's - looks like. |
 | `src/provider.ts` | The provider's interface, the HTTP client, and the classification of its failures. |
 | `src/rateLimiter.ts`, `src/circuitBreaker.ts` | The state shared between instances, per channel. |
 | `src/webhooks.ts` | Delivers the outbox to Rails. |
@@ -313,6 +349,8 @@ Signed `X-Pickup-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256 of "<t>.<raw bo
 ## Logs
 
 ```
+[13:39:05] INFO: holding "comment_created" for user 4 for up to 60000ms, to digest with others for "comment_created:event:3"
+[13:40:05] INFO: digest 9b2f…: 3 notifications for "4:comment_created:event:3" go out as one
 [13:40:12] INFO: queued "event_cancelled" for user 4 via email -> push -> sms
 [13:40:12] INFO: sent email to priya@example.com in 213ms (attempt 1)
 [13:40:14] WARN: email to leo@example.com: provider answered 503 - nothing sent, retrying in 412ms
@@ -340,6 +378,11 @@ Signed `X-Pickup-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256 of "<t>.<raw bo
 - **Fair, but with no priorities and no deadlines.** Groups take turns; within a group it is first
   come, first served. Nothing can jump the queue, and a message that is no longer worth sending is
   sent anyway.
+- **A digest window is fixed, and counted from the first arrival.** There is no "quiet for a while,
+  then send": a steady trickle is cut into windows wherever they happen to fall, and a held
+  notification cannot be let out early or withdrawn.
+- **Digests delay everything in them**, by up to the window. Nothing marks a held notification as
+  too urgent to wait; the caller must simply not ask for it to be digested.
 - **Fairness is per pass.** Each claim starts again from every group's oldest; there is no memory
   of who was served last, and no weighting. With more groups due than slots, the groups whose
   oldest message has waited longest go first.

@@ -24,6 +24,8 @@ interface NotificationBody {
   fallback_after_ms?: number;
   /** Deliveries of different groups take turns in the queue. */
   group?: string;
+  /** Hold it for up to `window_ms` and send it together with others for the same recipient and `key`. */
+  digest?: { key: string; window_ms: number };
 }
 
 const notificationSchema = {
@@ -48,6 +50,12 @@ const notificationSchema = {
       channels: { type: "array", items: { type: "string", enum: [...CHANNELS] }, minItems: 1, maxItems: CHANNELS.length, uniqueItems: true },
       fallback_after_ms: { type: "integer", minimum: 0, maximum: 24 * 60 * 60 * 1000 },
       group: { type: "string", minLength: 1, maxLength: 200 },
+      digest: {
+        type: "object",
+        required: ["key", "window_ms"],
+        additionalProperties: false,
+        properties: { key: { type: "string", minLength: 1, maxLength: 200 }, window_ms: { type: "integer", minimum: 0, maximum: 24 * 60 * 60 * 1000 } },
+      },
     },
   },
 };
@@ -209,11 +217,13 @@ export function buildNotifier(config: Config, pool: pg.Pool, overrides: Notifier
 
   // Accepts a notification for delivery. The answer says it was stored, not that it was sent:
   // delivery happens in the background and each step is reported by webhook (and GET below).
-  //   202 - stored, and the first channel of its plan is queued
+  //   202 - stored, and the first channel of its plan is queued - or, with `digest`,
+  //         stored and held until its window closes
   //   422 - unknown template or missing template data, or the recipient has no
   //         address for any of the requested channels; nothing was stored
   app.post<{ Body: NotificationBody }>("/notifications", { schema: notificationSchema }, async (request, reply) => {
     const { to, template, data = {}, reference, channels = ["email"], fallback_after_ms: fallbackAfterMs, group } = request.body;
+    const digest = request.body.digest ? { key: request.body.digest.key, windowMs: request.body.digest.window_ms } : null;
 
     try {
       render(template, { recipient_name: to.name, ...data });
@@ -231,16 +241,18 @@ export function buildNotifier(config: Config, pool: pg.Pool, overrides: Notifier
       return reply.code(422).send({ error: "unreachable_recipient", message });
     }
 
-    const notification = await store.enqueue({ reference, recipient: to, template, data, channels, fallbackAfterMs, group });
+    const notification = await store.enqueue({ reference, recipient: to, template, data, channels, fallbackAfterMs, group, digest });
     worker.nudge();
     // An address that is already suppressed can settle the whole plan on the spot.
-    if (notification.status !== "pending") dispatcher.nudge();
+    if (notification.status === "failed") dispatcher.nudge();
     app.log.info(
       { id: notification.id, template, userId: to.user_id, channels, group, reference },
-      `queued "${template}" for user ${to.user_id} via ${channels.join(" -> ")}`
+      notification.status === "held"
+        ? `holding "${template}" for user ${to.user_id} for up to ${digest!.windowMs}ms, to digest with others for "${digest!.key}"`
+        : `queued "${template}" for user ${to.user_id} via ${channels.join(" -> ")}`
     );
 
-    return reply.code(202).send({ id: notification.id, status: notification.status, channels });
+    return reply.code(202).send({ id: notification.id, status: notification.status, channels, held_until: notification.release_at?.toISOString() ?? null });
   });
 
   app.get<{ Params: { id: string } }>("/notifications/:id", { schema: idParams }, async (request, reply) => {

@@ -26,7 +26,7 @@ class NotifierTest < ActiveSupport::TestCase
     assert_requested request
   end
 
-  test "deliver passes on the channel plan, the fallback time in milliseconds, and the group" do
+  test "deliver passes on the channel plan, the fallback time and digest window in milliseconds, and the group" do
     leo = users(:leo)
     request = stub_notifier.with(
       body: {
@@ -35,11 +35,15 @@ class NotifierTest < ActiveSupport::TestCase
         data: {},
         channels: %w[email push sms],
         fallback_after_ms: 120_000,
-        group: "event:7"
+        group: "event:7",
+        digest: { key: "comment_created:event:7", window_ms: 60_000 }
       }.to_json
     )
 
-    Notifier.deliver(user: leo, template: "event_cancelled", channels: %w[email push sms], fallback_after: 2.minutes, group: "event:7")
+    Notifier.deliver(
+      user: leo, template: "event_cancelled", channels: %w[email push sms], fallback_after: 2.minutes, group: "event:7",
+      digest: { key: "comment_created:event:7", window: 1.minute }
+    )
 
     assert_requested request
   end
