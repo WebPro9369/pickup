@@ -5,6 +5,7 @@ class User < ApplicationRecord
   has_many :participations, dependent: :destroy
   has_many :events, through: :participations
   has_many :comments, dependent: :destroy
+  has_many :notifications, dependent: :destroy
 
   normalizes :email, with: ->(email) { email.strip.downcase }
 

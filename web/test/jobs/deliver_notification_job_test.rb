@@ -1,43 +1,70 @@
 require "test_helper"
 
 class DeliverNotificationJobTest < ActiveJob::TestCase
-  test "delivers through the notifier" do
-    request = stub_notifier
-
-    DeliverNotificationJob.perform_now(users(:maya).id, "participant_joined", { participant_name: "Sam" })
-
-    assert_requested request, times: 1
+  setup do
+    @notification = Notification.create!(
+      user: users(:maya), template: "participant_joined", data: { participant_name: "Sam", event_title: "Basketball" }
+    )
   end
 
-  test "retries while the notifier is unavailable" do
-    stub_notifier(status: 502, body: { error: "provider_unavailable" })
+  test "hands the notification to the notifier and records its id" do
+    request = stub_notifier(body: { id: "44444444-4444-4444-8444-444444444444", status: "queued" }).with(
+      # A hash, not a JSON string: the data comes back from a jsonb column in its own key order.
+      body: {
+        to: { user_id: users(:maya).id, email: "maya@example.com", name: "Maya" },
+        template: "participant_joined",
+        data: { participant_name: "Sam", event_title: "Basketball" },
+        reference: @notification.id.to_s
+      }
+    )
 
-    assert_enqueued_with(job: DeliverNotificationJob) do
-      DeliverNotificationJob.perform_now(users(:maya).id, "participant_joined", {})
+    DeliverNotificationJob.perform_now(@notification.id)
+
+    assert_requested request, times: 1
+    assert @notification.reload.accepted?
+    assert_equal "44444444-4444-4444-8444-444444444444", @notification.notifier_id
+  end
+
+  test "does nothing for a notification that was already handed over" do
+    DeliverNotificationJob.perform_now(notifications(:accepted).id)
+
+    assert_not_requested :post, NOTIFIER_URL
+  end
+
+  test "retries while the notifier is unavailable, leaving the notification pending" do
+    stub_notifier(status: 503, body: { error: "unavailable" })
+
+    assert_enqueued_with(job: DeliverNotificationJob, args: [ @notification.id ]) do
+      DeliverNotificationJob.perform_now(@notification.id)
     end
+    assert @notification.reload.pending?
   end
 
   test "retries until it goes through" do
-    stub_request(:post, NOTIFIER_URL)
-      .to_return({ status: 502, body: "{}" }, { status: 502, body: "{}" }, { status: 202, body: { status: "sent" }.to_json })
+    stub_request(:post, NOTIFIER_URL).to_timeout.then.to_return(status: 503, body: "{}").then
+      .to_return(status: 202, body: { id: SecureRandom.uuid, status: "queued" }.to_json)
 
     perform_enqueued_jobs do
-      DeliverNotificationJob.perform_later(users(:maya).id, "participant_joined", {})
+      DeliverNotificationJob.perform_later(@notification.id)
     end
 
     assert_requested :post, NOTIFIER_URL, times: 3
+    assert @notification.reload.accepted?
   end
 
-  test "drops notifications the notifier rejects" do
-    stub_notifier(status: 422, body: { error: "unknown_template" })
+  test "marks the notification rejected when the notifier refuses it" do
+    stub_notifier(status: 422, body: { error: "invalid_template", message: "Unknown template \"nope\"" })
 
     assert_no_enqueued_jobs do
-      DeliverNotificationJob.perform_now(users(:maya).id, "nope", {})
+      DeliverNotificationJob.perform_now(@notification.id)
     end
+
+    assert @notification.reload.rejected?
+    assert_equal "Unknown template \"nope\"", @notification.last_error
   end
 
-  test "drops notifications for users who no longer exist" do
-    assert_nothing_raised { DeliverNotificationJob.perform_now(-1, "participant_joined", {}) }
+  test "drops jobs for notifications that no longer exist" do
+    assert_nothing_raised { DeliverNotificationJob.perform_now(-1) }
     assert_not_requested :post, NOTIFIER_URL
   end
 end

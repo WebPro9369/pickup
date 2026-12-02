@@ -57,14 +57,17 @@ class EventTest < ActiveSupport::TestCase
   test "cancel! notifies the other participants and broadcasts" do
     event = events(:basketball)
 
-    assert_enqueued_with(job: DeliverNotificationJob, args: [ users(:leo).id, "event_cancelled", event.notification_data ]) do
-      assert_enqueued_with(job: RealtimePublishJob, args: [ "event:#{event.id}", "event.cancelled", { event_id: event.id } ]) do
+    assert_enqueued_with(job: RealtimePublishJob, args: [ "event:#{event.id}", "event.cancelled", { event_id: event.id } ]) do
+      assert_difference -> { Notification.count }, 1 do
         event.cancel!
       end
     end
 
     assert event.reload.cancelled?
-    assert_equal 1, enqueued_jobs.count { |job| job["job_class"] == "DeliverNotificationJob" }
+    notification = Notification.order(:id).last
+    assert_equal [ users(:leo), "event_cancelled", "pending" ], [ notification.user, notification.template, notification.status ]
+    assert_equal event.title, notification.data["event_title"]
+    assert_enqueued_with(job: DeliverNotificationJob, args: [ notification.id ])
   end
 
   test "cancel! does nothing the second time" do

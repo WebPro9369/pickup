@@ -4,6 +4,8 @@ require "rails/test_help"
 require "webmock/minitest"
 
 # Tests never talk to the real Node services: stub them with WebMock.
+# One notifier instance keeps the stubs simple; NotifierTest covers having several.
+Rails.configuration.x.notifier.urls = [ "http://localhost:4002" ]
 WebMock.disable_net_connect!(allow_localhost: false)
 
 module ServiceStubs
@@ -15,7 +17,7 @@ module ServiceStubs
       .to_return(status: status, body: body.to_json, headers: { "Content-Type" => "application/json" })
   end
 
-  def stub_notifier(status: 202, body: { id: "ntf_test", status: "sent" })
+  def stub_notifier(status: 202, body: { id: SecureRandom.uuid, status: "queued" })
     stub_request(:post, NOTIFIER_URL)
       .to_return(status: status, body: body.to_json, headers: { "Content-Type" => "application/json" })
   end
@@ -33,6 +35,14 @@ end
 
 module ActionDispatch
   class IntegrationTest
+    # Posts a delivery-status webhook the way the notifier does, signature included.
+    def post_notifier_webhook(payload, secret: Rails.configuration.x.notifier.webhook_secret, at: Time.current)
+      body = payload.to_json
+      signature = OpenSSL::HMAC.hexdigest("SHA256", secret, "#{at.to_i}.#{body}")
+      post internal_notification_events_path, params: body,
+        headers: { "Content-Type" => "application/json", Notifier::SIGNATURE_HEADER => "t=#{at.to_i},v1=#{signature}" }
+    end
+
     def sign_in_as(user, password: "password")
       post session_path, params: { email: user.email, password: password }
       assert_redirected_to root_path

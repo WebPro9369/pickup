@@ -10,7 +10,7 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[8.1].define(version: 2026_01_01_000005) do
+ActiveRecord::Schema[8.1].define(version: 2026_01_01_000007) do
   # These are extensions that must be enabled in order to support this database
   enable_extension "pg_catalog.plpgsql"
 
@@ -38,6 +38,25 @@ ActiveRecord::Schema[8.1].define(version: 2026_01_01_000005) do
     t.datetime "updated_at", null: false
     t.index ["organizer_id"], name: "index_events_on_organizer_id"
     t.index ["starts_at"], name: "index_events_on_starts_at"
+  end
+
+  create_table "notifications", force: :cascade do |t|
+    t.bigint "user_id", null: false
+    t.string "template", null: false
+    t.jsonb "data", default: {}, null: false
+    t.string "status", default: "pending", null: false
+    t.string "notifier_id"
+    t.string "last_error"
+    t.datetime "accepted_at"
+    t.datetime "sent_at"
+    t.datetime "failed_at"
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.datetime "delivered_at"
+    t.datetime "bounced_at"
+    t.index ["notifier_id"], name: "index_notifications_on_notifier_id", unique: true
+    t.index ["status", "created_at"], name: "index_notifications_on_status_and_created_at"
+    t.index ["user_id"], name: "index_notifications_on_user_id"
   end
 
   create_table "participations", force: :cascade do |t|
@@ -212,6 +231,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_01_01_000005) do
   add_foreign_key "comments", "events"
   add_foreign_key "comments", "users"
   add_foreign_key "events", "users", column: "organizer_id"
+  add_foreign_key "notifications", "users"
   add_foreign_key "participations", "events"
   add_foreign_key "participations", "users"
   add_foreign_key "solid_queue_batch_executions", "solid_queue_batches", column: "batch_id", on_delete: :cascade

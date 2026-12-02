@@ -40,8 +40,9 @@ class Participation < ApplicationRecord
     def announce_join
       return if organizer?
 
-      DeliverNotificationJob.perform_later(
-        event.organizer_id, "participant_joined", event.notification_data.merge(participant_name: user.name)
+      Notification.deliver_later(
+        user_id: event.organizer_id, template: "participant_joined",
+        data: event.notification_data.merge(participant_name: user.name)
       )
       publish_roster_change
     end
@@ -50,8 +51,9 @@ class Participation < ApplicationRecord
       # Nothing to announce when the event itself is being deleted.
       return if destroyed_by_association
 
-      DeliverNotificationJob.perform_later(
-        event.organizer_id, "participant_left", event.notification_data.merge(participant_name: user.name)
+      Notification.deliver_later(
+        user_id: event.organizer_id, template: "participant_left",
+        data: event.notification_data.merge(participant_name: user.name)
       )
       publish_roster_change
     end

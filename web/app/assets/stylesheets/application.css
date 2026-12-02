@@ -30,3 +30,5 @@ button.danger { color: var(--danger); }
 .flash { padding: 10px 14px; border-radius: 8px; background: #e3f4ec; }
 .flash-alert { background: #fbe9e7; color: var(--danger); }
 .errors { color: var(--danger); margin: 0; padding-left: 18px; }
+.live { white-space: nowrap; text-align: right; }
+.live span { display: block; }

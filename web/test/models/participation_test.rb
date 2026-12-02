@@ -38,10 +38,10 @@ class ParticipationTest < ActiveSupport::TestCase
 
     event.participations.create!(user: users(:sam))
 
-    assert_enqueued_with(
-      job: DeliverNotificationJob,
-      args: [ users(:maya).id, "participant_joined", event.notification_data.merge(participant_name: "Sam") ]
-    )
+    notification = Notification.order(:id).last
+    assert_equal [ users(:maya), "participant_joined" ], [ notification.user, notification.template ]
+    assert_equal event.notification_data.merge(participant_name: "Sam"), notification.data.symbolize_keys
+    assert_enqueued_with(job: DeliverNotificationJob, args: [ notification.id ])
     assert_enqueued_with(
       job: RealtimePublishJob,
       args: [ "event:#{event.id}", "roster.changed", { event_id: event.id, participants_count: 3, spots_left: 7 } ]
@@ -53,10 +53,10 @@ class ParticipationTest < ActiveSupport::TestCase
 
     participations(:leo_basketball).destroy!
 
-    assert_enqueued_with(
-      job: DeliverNotificationJob,
-      args: [ users(:maya).id, "participant_left", event.notification_data.merge(participant_name: "Leo") ]
-    )
+    notification = Notification.order(:id).last
+    assert_equal [ users(:maya), "participant_left" ], [ notification.user, notification.template ]
+    assert_equal "Leo", notification.data["participant_name"]
+    assert_enqueued_with(job: DeliverNotificationJob, args: [ notification.id ])
     assert_enqueued_with(
       job: RealtimePublishJob,
       args: [ "event:#{event.id}", "roster.changed", { event_id: event.id, participants_count: 1, spots_left: 9 } ]

@@ -7,6 +7,8 @@
 <div id="event"
      data-channel="<%= @event.realtime_channel %>"
      data-roster-url="<%= roster_event_path(@event) %>"
+     data-comments-url="<%= event_comments_path(@event) %>"
+     data-token-url="<%= realtime_token_path %>"
      <% if signed_in? %>
        data-realtime-url="<%= Realtime.public_url %>"
        data-realtime-token="<%= Realtime.token_for(current_user) %>"
@@ -21,7 +23,10 @@
         organized by <%= @event.organizer.name %>
       </p>
     </div>
-    <span id="live-status" class="muted" hidden>○ offline</span>
+    <span class="muted live">
+      <span id="live-status" hidden>○ offline</span>
+      <span id="presence" hidden></span>
+    </span>
   </header>
 
   <% if @event.description.present? %>

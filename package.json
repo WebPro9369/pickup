@@ -1,7 +1,7 @@
 {
   "name": "pickup",
   "private": true,
-  "description": "Pickup - sports meetups. Rails app plus two Node services.",
+  "description": "Pickup - sports meetups. Rails app plus three Node services.",
   "workspaces": [
     "services/*"
   ],

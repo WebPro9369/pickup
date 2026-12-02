@@ -2,15 +2,20 @@
   "name": "@pickup/notifier",
   "private": true,
   "type": "module",
-  "description": "Renders and sends e-mail notifications through a (fake, flaky) provider.",
+  "description": "Queues, renders and delivers e-mail notifications through a (fake, flaky) provider.",
   "scripts": {
     "dev": "node --watch src/server.ts",
     "start": "node src/server.ts",
-    "test": "node --test \"test/**/*.test.ts\"",
-    "typecheck": "tsc -p ."
+    "test": "NODE_ENV=test node --test \"test/**/*.test.ts\"",
+    "typecheck": "tsc -p .",
+    "db:setup": "node src/cli/db-setup.ts"
   },
   "dependencies": {
     "fastify": "^5.2.0",
+    "pg": "^8.23.1",
     "pino-pretty": "^13.2.0"
+  },
+  "devDependencies": {
+    "@types/pg": "^8.23.1"
   }
 }

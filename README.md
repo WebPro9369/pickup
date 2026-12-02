@@ -9,23 +9,26 @@ This repository is the starting point for a take-home exercise. **Your task is d
 ## What's in here
 
 ```
-                    ┌──────────────────────────┐
-   browser ───────▶ │ web/   Rails 8 + Postgres │  users, events, participations, comments
-      │             │        Solid Queue jobs   │
-      │             └───────┬──────────┬────────┘
-      │       POST /publish │          │ POST /notifications
-      │                     ▼          ▼
-      │   ┌─────────────────────┐  ┌──────────────────────┐
-      └──▶│ services/realtime   │  │ services/notifier     │──▶ fake e-mail provider
- WebSocket│ WebSocket gateway   │  │ renders + sends mail  │    (slow, flaky, in-memory outbox)
-          └─────────────────────┘  └──────────────────────┘
+                    ┌───────────────────────────┐
+   browser ───────▶ │ web/   Rails 8 + Postgres  │  users, events, participations, comments,
+      │             │        Solid Queue jobs    │  notifications (delivery status)
+      │             └──┬───────────┬─────────▲───┘
+      │   POST /publish│           │POST     │ signed webhooks:
+      │                │           │/notifications   sent / delivered / bounced / failed
+      │                ▼           ▼         │
+      │   ┌─────────────────────┐ ┌──────────┴────────────┐  send, look up   ┌────────────────────┐
+      └──▶│ services/realtime   │ │ services/notifier  ×2  │ ───────────────▶ │ services/mailroom   │
+ WebSocket│ WebSocket gateway   │ │ durable queue, workers │ ◀─────────────── │ pretend e-mail API  │
+          │ history · presence  │ │ shared limit + breaker │  signed receipts │ (the outside world) │
+          └─────────────────────┘ └───────────────────────┘                  └────────────────────┘
 ```
 
 | Part | Tech | Port | What it does |
 | --- | --- | --- | --- |
-| [`web/`](web) | Rails 8.1, Postgres, Solid Queue, Minitest | 3000 | The product: accounts, events, joining, comments. Server-rendered HTML. |
-| [`services/realtime/`](services/realtime/README.md) | Node, TypeScript, Fastify, `ws` | 4001 | Pushes live updates to open event pages. Rails publishes over HTTP; browsers subscribe over WebSocket. |
-| [`services/notifier/`](services/notifier/README.md) | Node, TypeScript, Fastify | 4002 | Renders e-mail templates and sends them through a deliberately unreliable fake provider. |
+| [`web/`](web) | Rails 8.1, Postgres, Solid Queue, Minitest | 3000 | The product: accounts, events, joining, comments. Server-rendered HTML. Tracks what happened to every e-mail it asked for. |
+| [`services/realtime/`](services/realtime/README.md) | Node, TypeScript, Fastify, `ws` | 4001 | Pushes live updates to open event pages. Rails publishes over HTTP; browsers subscribe over WebSocket. Numbers every message so reconnecting clients can resume, tracks who is on a page, and polices slow or noisy connections. |
+| [`services/notifier/`](services/notifier/README.md) | Node, TypeScript, Fastify, `pg` | 4002, 4003 | Accepts notifications into a Postgres-backed queue and delivers them in the background, as **two instances** that share the queue, one rate limit and one circuit breaker. Classifies provider failures, never retries a send whose outcome is unknown without asking the provider first, confirms delivery from receipts, and reports every step to Rails by signed webhook. |
+| [`services/mailroom/`](services/mailroom/README.md) | Node, TypeScript, Fastify | 4010 | **Not part of the product.** A local stand-in for a third-party e-mail API: rate limited, slow, sometimes failing, sometimes accepting a message without answering, with eventually-consistent search and unreliable delivery receipts. No account or network needed. |
 
 Rails never calls the Node services during a web request. Model callbacks enqueue jobs
 (`web/app/jobs`) and the jobs make the HTTP calls through small clients in `web/app/services`.
@@ -44,8 +47,9 @@ Then, from the repository root:
 bin/dev
 ```
 
-That installs gems and npm packages, creates and seeds the database, and starts all four
-processes (Rails, the job worker and both Node services) in one terminal. Open
+That installs gems and npm packages, creates the databases, seeds the app, and starts all six
+processes (Rails, the job worker, the realtime gateway, two notifier instances and the pretend
+e-mail provider) in one terminal. Open
 <http://localhost:3000> and sign in as `maya@example.com` / `password` (every seeded account uses
 that password; see `web/db/seeds.rb`).
 
@@ -53,14 +57,14 @@ Other commands:
 
 | Command | What it does |
 | --- | --- |
-| `bin/setup` | Install dependencies and prepare the database, without starting anything. |
+| `bin/setup` | Install dependencies and prepare the databases, without starting anything. |
 | `bin/test` | Run everything: Rails tests, Node tests and the TypeScript type check. |
 | `cd web && bin/rails test test/models/event_test.rb` | Run part of the Rails suite. |
 | `npm test -w @pickup/notifier` | Run one Node service's tests. |
 | `cd web && bin/rubocop` | Ruby lint. |
 
-To run the processes separately (useful when you want to stop one of them), look at the four
-commands at the bottom of [`bin/dev`](bin/dev).
+To run the processes separately (useful when you want to stop or `kill -9` one of them), look at
+the six commands at the bottom of [`bin/dev`](bin/dev).
 
 ### Postgres
 
@@ -78,46 +82,79 @@ cp .env.example .env
 
 `bin/setup`, `bin/dev` and `bin/test` read `.env` if it exists.
 
+There are two databases per environment: `pickup_development` (Rails, including its job queue) and
+`pickup_notifier_development` (the notifier's queue and the state its instances share, with its own
+migrations in `services/notifier/migrations`). The notifier reads the same `DB_*` variables as Rails. Its tests use
+`pickup_notifier_test` and create it on first run. Note that Node connects over TCP to `localhost`
+where Rails defaults to the Unix socket; a stock local Postgres accepts both.
+
 ## How the pieces talk
 
 **Rails → realtime.** `Realtime.publish(channel:, event:, data:)` posts to `POST /publish` with a
-shared bearer token. The gateway forwards the message to every WebSocket subscribed to that channel.
-Today there is one kind of channel, `event:<id>`, carrying `comment.created`, `roster.changed` and
-`event.cancelled`.
+shared bearer token. The gateway gives the message the next sequence number on its channel, keeps it
+for a while, and forwards it to every WebSocket subscribed to that channel. Today there is one kind
+of channel, `event:<id>`, carrying `comment.created`, `roster.changed` and `event.cancelled`.
 
 **Browser → realtime.** The event page embeds a short-lived JWT (`Realtime.token_for(user)`, HS256,
 signed with a secret both sides know). `web/app/assets/javascripts/live.js` opens a WebSocket with
-it and subscribes to the page's channel.
+it and subscribes to the page's channel. When the connection drops it reconnects and says where it
+left off; the gateway replays what it missed, or tells it to `resync`, in which case the page
+re-fetches its state from Rails. Before the token expires the page gets a fresh one from
+`GET /realtime_token`.
 
-**Rails → notifier.** `Notifier.deliver(user:, template:, data:)` posts to `POST /notifications`.
-The notifier renders the template and waits for the provider's answer: `202` sent, `502` provider
-refused, `504` provider did not answer in time. Templates live in the notifier
+**Rails → notifier.** Every e-mail starts as a `Notification` row in Rails. `DeliverNotificationJob`
+posts it to `POST /notifications` on one of the notifier instances, picked at random; the notifier
+stores it and answers `202 queued` straight away. Templates live in the notifier
 (`services/notifier/src/templates.ts`).
 
-Both services document their API and their **known limitations** in their own README. Read those.
+**Notifier → mailroom.** A worker on either instance sends the e-mail to the provider, tagged with
+the notification's id. The provider answers `202` (accepted, not yet delivered), refuses, rate
+limits, or says nothing at all. When it says nothing the notifier does not guess: it searches the
+provider for that id before deciding whether to retry.
+
+**Mailroom → notifier.** Some time later the provider posts a signed delivery receipt — delivered or
+bounced — to whichever notifier instance it reaches. Receipts can be late, duplicated or missing, so
+the notifier also asks when one is overdue.
+
+**Notifier → Rails.** Each step — `sent`, then `delivered` or `bounced`, or `failed` — is posted as a
+signed webhook to `POST /internal/notification_events` (`Internal::NotificationEventsController`),
+and Rails moves the `Notification` forward. Webhooks are delivered at least once and in no
+particular order.
+
+Each service documents its API and its **known limitations** in its own README. Read those — and
+read mailroom's the way you would read a vendor's documentation.
 
 ## Watching and breaking things
 
-The notifier's e-mail provider is fake but behaves like a real one on a bad day: it is slow, it
-sometimes fails, and it occasionally delivers an e-mail without ever answering. You can see what was
-"delivered" and change how badly it behaves while everything is running:
+The e-mail provider (mailroom) behaves like a real one on a bad day: it is slow, it sometimes fails,
+it bounces the odd message, and it occasionally accepts an e-mail without ever answering. You can see
+what was really delivered and change how badly it behaves while everything is running:
 
 ```bash
-curl -s -H "Authorization: Bearer dev-internal-token" localhost:4002/outbox
+curl -s -H "Authorization: Bearer dev-mailroom-key" localhost:4010/inbox
 ```
 
 ```bash
-curl -s -X PUT -H "Authorization: Bearer dev-internal-token" -H "Content-Type: application/json" -d '{"failureRate": 0.5, "ghostRate": 0.2}' localhost:4002/chaos
+curl -s -X PUT -H "Authorization: Bearer dev-mailroom-key" -H "Content-Type: application/json" -d '{"failureRate": 0.5, "ghostRate": 0.2}' localhost:4010/chaos
 ```
 
-Both Node services log what they are doing, which is the quickest way to see a failure as it
+`GET localhost:4010/stats` counts what the provider accepted, refused and rate limited. Mail to
+anything `@invalid.test` is always rejected and to anything `@bounce.test` always bounces.
+
+All the Node services log what they are doing, which is the quickest way to see a failure as it
 happens — a publish that reached nobody, or the provider timing out after delivering:
 
 ```
-[13:40:12] INFO: publish comment.created -> event:1 (2 subscribers)
-[13:40:12] INFO: sending "comment_created" to sam@example.com
-[13:40:13] WARN: 504 "comment_created" to sam@example.com: provider never answered after 1502ms - delivery UNKNOWN
+[13:40:12] INFO: publish comment.created -> event:1 #7 (2 subscribers)
+[13:40:12] INFO: queued "comment_created" to sam@example.com
+[13:40:13] WARN: "comment_created" to sam@example.com: provider timeout after 1502ms - delivery UNKNOWN, will ask the provider
+[13:40:18] INFO: "comment_created" to sam@example.com: the provider did accept it (attempt 1)
+[13:40:18] INFO: webhook notification.sent delivered (attempt 1)
+[13:40:19] INFO: receipt: msg_4f… delivered
 ```
+
+`GET /stats` on the realtime gateway and on each notifier instance (with the internal bearer token)
+shows queue depth, the shared breaker and rate limit, connection counts and the like.
 
 Run with `LOG_LEVEL=debug` for more, `LOG_FORMAT=json` for machine-readable lines with every
 structured field, or `LOG=off` for silence.
@@ -134,8 +171,14 @@ Everything has a development default, so you don't need to set any of these.
 | --- | --- | --- |
 | `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD` | local socket, OS user | web |
 | `REALTIME_URL` / `REALTIME_PUBLIC_URL` | `http://localhost:4001` / `ws://localhost:4001` | web |
-| `NOTIFIER_URL` | `http://localhost:4002` | web |
+| `NOTIFIER_URLS` | `http://localhost:4002,http://localhost:4003` | web |
+| `NOTIFIER_WEBHOOK_SECRET` | `dev-notifier-webhook-secret` | web, notifier |
+| `WEBHOOK_URL` | `http://localhost:3000/internal/notification_events` | notifier |
 | `INTERNAL_API_TOKEN` | `dev-internal-token` | web, realtime, notifier |
 | `REALTIME_JWT_SECRET` | `dev-realtime-jwt-secret` | web, realtime |
-| `PROVIDER_FAILURE_RATE`, `PROVIDER_GHOST_RATE`, `PROVIDER_MIN_LATENCY_MS`, `PROVIDER_MAX_LATENCY_MS`, `PROVIDER_TIMEOUT_MS` | `0.15`, `0.05`, `30`, `400`, `1500` | notifier |
-| `LOG` (`off` to silence), `LOG_LEVEL`, `LOG_FORMAT` (`json`) | on, `info`, pretty | realtime, notifier |
+| `MAILROOM_URL`, `MAILROOM_API_KEY`, `MAILROOM_RECEIPT_SECRET` | `http://localhost:4010`, `dev-mailroom-key`, `dev-mailroom-receipt-secret` | notifier, mailroom |
+| `MAILROOM_RECEIPT_URLS` | both notifier instances' `/provider/receipts` | mailroom |
+| `LOG` (`off` to silence), `LOG_LEVEL`, `LOG_FORMAT` (`json`) | on, `info`, pretty | realtime, notifier, mailroom |
+
+The notifier's worker, rate-limit, breaker and webhook settings, the gateway's limits and the
+provider's behaviour are listed with their defaults in each service's `src/config.ts`.

@@ -8,7 +8,10 @@ Rails.application.configure do
   # Signs the tokens browsers present to the realtime gateway.
   config.x.realtime.jwt_secret = ENV.fetch("REALTIME_JWT_SECRET", "dev-realtime-jwt-secret")
 
-  config.x.notifier.url = ENV.fetch("NOTIFIER_URL", "http://localhost:4002")
+  # Every notifier instance. They share one queue, so a request can go to any of them.
+  config.x.notifier.urls = ENV.fetch("NOTIFIER_URLS", "http://localhost:4002,http://localhost:4003").split(",").map(&:strip)
+  # Verifies the signature on the notifier's delivery-status webhooks.
+  config.x.notifier.webhook_secret = ENV.fetch("NOTIFIER_WEBHOOK_SECRET", "dev-notifier-webhook-secret")
 
   # Bearer token for server-to-server calls, in both directions.
   config.x.internal_api_token = ENV.fetch("INTERNAL_API_TOKEN", "dev-internal-token")

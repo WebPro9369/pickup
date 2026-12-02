@@ -21,9 +21,9 @@ class Comment < ApplicationRecord
       RealtimePublishJob.perform_later(event.realtime_channel, "comment.created", as_realtime_payload)
 
       event.participants.where.not(id: user_id).find_each do |participant|
-        DeliverNotificationJob.perform_later(
-          participant.id, "comment_created",
-          event.notification_data.merge(author_name: user.name, excerpt: body.truncate(140))
+        Notification.deliver_later(
+          user_id: participant.id, template: "comment_created",
+          data: event.notification_data.merge(author_name: user.name, excerpt: body.truncate(140))
         )
       end
     end
